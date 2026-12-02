@@ -379,6 +379,77 @@ class DtrDeleteRequestTest extends TestCase
         $this->assertFalse($dtr->is_adjusted);
     }
 
+    public function test_office_admin_can_override_missing_pm_out_when_other_biometric_slots_have_seconds(): void
+    {
+        foreach ([
+            ['punch_time' => '2026-11-27 07:44:27', 'punch_state' => 0],
+            ['punch_time' => '2026-11-27 12:10:15', 'punch_state' => 1],
+            ['punch_time' => '2026-11-27 12:34:49', 'punch_state' => 0],
+        ] as $log) {
+            AttendanceRawLog::query()->create([
+                'device_serial_number' => 'DEV-01',
+                'biometric_pin' => '022936',
+                'employee_control_no' => '022936',
+                'punch_time' => $log['punch_time'],
+                'punch_state' => $log['punch_state'],
+                'verify_type' => 15,
+                'sync_source' => 'ADMS',
+            ]);
+        }
+
+        $dtr = DailyTimeRecord::query()->create([
+            'employee_control_no' => '022936',
+            'department_id' => $this->department->id,
+            'record_date' => '2026-11-27',
+            'day_of_week' => 'Friday',
+            'am_arrival' => '07:44:27',
+            'am_departure' => '12:10:15',
+            'pm_arrival' => '12:34:49',
+            'pm_departure' => null,
+            'rendered_hours' => 0.00,
+            'status' => DailyTimeRecord::STATUS_PRESENT,
+            'is_adjusted' => false,
+            'adjusted_slots' => null,
+        ]);
+
+        Sanctum::actingAs($this->deptAdmin);
+
+        // Saving missing PM Out succeeds even when untouched biometric slots omit seconds
+        $this->postJson('/api/attendance/dtr/override', [
+            'employee_control_no' => '022936',
+            'date' => '2026-11-27',
+            'am_arrival' => '7:44 AM',
+            'am_departure' => '12:10 PM',
+            'pm_arrival' => '12:34 PM',
+            'pm_departure' => '5:00 PM',
+            'remark' => 'forgot to out',
+            'adjusted_slots' => ['pm_departure' => 'forgot to out'],
+        ])
+            ->assertOk()
+            ->assertJsonPath('dtr.pm_departure', '17:00:00')
+            ->assertJsonPath('dtr.am_arrival', '07:44:27')
+            ->assertJsonPath('dtr.am_departure', '12:10:15')
+            ->assertJsonPath('dtr.pm_arrival', '12:34:49');
+
+        $dtr->refresh();
+        $this->assertSame('07:44:27', $dtr->am_arrival);
+        $this->assertSame('12:10:15', $dtr->am_departure);
+        $this->assertSame('12:34:49', $dtr->pm_arrival);
+        $this->assertSame('17:00:00', $dtr->pm_departure);
+
+        // Attempting to change an existing biometric slot still returns 422
+        $this->postJson('/api/attendance/dtr/override', [
+            'employee_control_no' => '022936',
+            'date' => '2026-11-27',
+            'am_arrival' => '7:45 AM',
+            'am_departure' => '12:10 PM',
+            'pm_arrival' => '12:34 PM',
+            'pm_departure' => '5:00 PM',
+            'remark' => 'forgot to out',
+            'adjusted_slots' => ['pm_departure' => 'forgot to out'],
+        ])->assertStatus(422);
+    }
+
     private function createSchemas(): void
     {
         Schema::connection('hr')->create('yOffice', function (Blueprint $table): void {

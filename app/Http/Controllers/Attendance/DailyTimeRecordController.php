@@ -24,6 +24,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
+use Throwable;
 
 /**
  * Controller for managing Daily Time Records (DTR / CSC Form 48),
@@ -750,12 +751,23 @@ class DailyTimeRecordController extends Controller
                 $incomingSlotRemark = trim((string) ($rawAdjustedSlots[$slotKey] ?? ''));
             }
 
-            if ($incomingTime !== $existingNormalized || $incomingSlotRemark !== '') {
+            $sameMinute = $incomingTime !== null
+                && $existingNormalized !== null
+                && substr($incomingTime, 0, 5) === substr($existingNormalized, 0, 5);
+
+            if (! $sameMinute || $incomingSlotRemark !== '') {
                 return response()->json([
                     'message' => "Existing biometric punch for {$slotLabel} cannot be overwritten or cleared without HR approval. Please submit a DTR Delete Request instead.",
                 ], 422);
             }
+
+            $incomingTimes[$slotKey] = $existingNormalized;
         }
+
+        $amArrival = $incomingTimes['am_arrival'];
+        $amDeparture = $incomingTimes['am_departure'];
+        $pmArrival = $incomingTimes['pm_arrival'];
+        $pmDeparture = $incomingTimes['pm_departure'];
 
         $account = $request->user();
         $adminId = $account?->id ?? null;
