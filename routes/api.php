@@ -91,6 +91,8 @@ Route::prefix('erms')->middleware(['erms.auth', 'throttle:60,1'])->group(functio
     Route::get('/city-mayor', [EmployeeController::class, 'ermsCityMayor']);
     Route::get('/city-vice-mayor', [EmployeeController::class, 'ermsCityViceMayor']);
     Route::get('/settings/signatories', [SettingsController::class, 'ermsSignatories']);
+    Route::get('/dtr/{controlNo}', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'ermsEmployeeMonthlyDtr']);
+    Route::post('/dtr/accomplishment', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'ermsSaveAccomplishment']);
 });
 
 /*

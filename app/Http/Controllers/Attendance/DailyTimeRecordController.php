@@ -18,6 +18,7 @@ use App\Models\HrisOffice;
 use App\Services\Attendance\DtrCalculationService;
 use App\Services\Attendance\UsbAttlogParserService;
 use App\Services\HrAccessControlService;
+use App\Services\Leave\LeaveEligibilityService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -34,8 +35,239 @@ class DailyTimeRecordController extends Controller
 {
     public function __construct(
         private readonly DtrCalculationService $dtrService,
-        private readonly UsbAttlogParserService $usbParser
+        private readonly UsbAttlogParserService $usbParser,
+        private readonly ?LeaveEligibilityService $leaveEligibilityService = null
     ) {}
+
+    /**
+     * Get monthly DTR records for an ALMS-onboarded employee via ERMS integration.
+     */
+    public function ermsEmployeeMonthlyDtr(Request $request, string $controlNo): JsonResponse
+    {
+        $validated = $request->validate([
+            'year' => ['nullable', 'integer', 'min:2010', 'max:2099'],
+            'month' => ['nullable', 'integer', 'min:1', 'max:12'],
+            'start_date' => ['nullable', 'date_format:Y-m-d'],
+            'end_date' => ['nullable', 'date_format:Y-m-d'],
+        ]);
+
+        $year = (int) ($validated['year'] ?? now()->year);
+        $month = (int) ($validated['month'] ?? now()->month);
+
+        $employee = HrisEmployee::findByControlNo($controlNo, true)
+            ?? HrisEmployee::findByControlNo($controlNo, false);
+        if (! $employee) {
+            return response()->json([
+                'message' => 'Employee not found in active HRIS records.',
+            ], 404);
+        }
+
+        $canonicalControlNo = (string) ($employee->control_no ?? $controlNo);
+
+        $eligibilityService = $this->leaveEligibilityService ?? app(LeaveEligibilityService::class);
+        $denied = $eligibilityService->assertErmsEmployeeIsPulled(
+            $canonicalControlNo,
+            fn (string $no): array => $this->dtrService->resolveControlNoVariants($no, $canonicalControlNo)
+        );
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        if (! empty($validated['start_date']) && ! empty($validated['end_date'])) {
+            $startDate = CarbonImmutable::parse($validated['start_date'])->startOfDay();
+            $endDate = CarbonImmutable::parse($validated['end_date'])->startOfDay();
+            if ($startDate->isAfter($endDate)) {
+                [$startDate, $endDate] = [$endDate, $startDate];
+            }
+            if ($startDate->diffInDays($endDate) > 45) {
+                return response()->json([
+                    'message' => 'Date range must not exceed 45 days.',
+                ], 422);
+            }
+            $year = $startDate->year;
+            $month = $startDate->month;
+        } else {
+            $startDate = CarbonImmutable::createFromDate($year, $month, 1)->startOfMonth();
+            $endDate = $startDate->endOfMonth();
+        }
+
+        $schedule = $this->dtrService->resolveSchedule($canonicalControlNo);
+        $records = $this->dtrService->calculateForEmployeeRange(
+            $canonicalControlNo,
+            $startDate->format('Y-m-d'),
+            $endDate->format('Y-m-d'),
+            null,
+            $employee,
+            $schedule
+        );
+
+        $workStartMinutes = $this->timeStringToMinutes($schedule['work_start_time'] ?? '08:00:00') ?? 480;
+        $breakEndMinutes = $this->timeStringToMinutes($schedule['break_end_time'] ?? '13:00:00') ?? 780;
+
+        $formattedRecords = $records->map(function (DailyTimeRecord $record) use ($workStartMinutes, $breakEndMinutes): array {
+            $waivedLate = (bool) $record->is_adjusted && in_array(
+                strtoupper(trim((string) ($record->adjustment_reason ?? ''))),
+                ['OFFICIAL_BUSINESS', 'PASS_SLIP', 'TRAVEL_ORDER', 'CERTIFICATE_OF_APPEARANCE'],
+                true
+            );
+            $statusUpper = strtoupper(trim((string) ($record->status ?? '')));
+            $amInMinutes = $this->timeStringToMinutes($record->am_arrival);
+            $pmInMinutes = $this->timeStringToMinutes($record->pm_arrival);
+
+            $amLate = ! $waivedLate
+                && ! in_array($statusUpper, [DailyTimeRecord::STATUS_ON_LEAVE, DailyTimeRecord::STATUS_ON_LEAVE_AM], true)
+                && $amInMinutes !== null
+                && $amInMinutes > $workStartMinutes;
+
+            $pmLate = ! $waivedLate
+                && ! in_array($statusUpper, [DailyTimeRecord::STATUS_ON_LEAVE, DailyTimeRecord::STATUS_ON_LEAVE_PM], true)
+                && $pmInMinutes !== null
+                && $pmInMinutes > $breakEndMinutes;
+
+            return [
+                'record_date' => substr((string) $record->record_date, 0, 10),
+                'day_of_week' => $record->day_of_week,
+                'am_arrival' => $record->am_arrival,
+                'am_departure' => $record->am_departure,
+                'pm_arrival' => $record->pm_arrival,
+                'pm_departure' => $record->pm_departure,
+                'late_minutes' => (int) ($record->late_minutes ?? 0),
+                'undertime_minutes' => (int) ($record->undertime_minutes ?? 0),
+                'overtime_minutes' => (int) ($record->overtime_minutes ?? 0),
+                'rendered_hours' => (float) ($record->rendered_hours ?? 0),
+                'status' => (string) ($record->status ?? ''),
+                'leave_type_code' => $record->leave_type_code,
+                'is_adjusted' => (bool) ($record->is_adjusted ?? false),
+                'adjustment_reason' => $record->adjustment_reason,
+                'adjustment_remarks' => $record->adjustment_remarks,
+                'adjusted_slots' => $record->adjusted_slots,
+                'workload_undertaken' => $record->workload_undertaken,
+                'am_late' => $amLate,
+                'pm_late' => $pmLate,
+            ];
+        })->values()->all();
+
+        $employmentStatus = strtoupper(trim((string) ($employee->status ?? '')));
+
+        return response()->json([
+            'employee_control_no' => $canonicalControlNo,
+            'is_contractual' => in_array($employmentStatus, ['CONTRACTUAL', 'HONORARIUM'], true),
+            'period' => [
+                'year' => $year,
+                'month' => $month,
+                'month_name' => $startDate->format('F'),
+                'start_date' => $startDate->format('Y-m-d'),
+                'end_date' => $endDate->format('Y-m-d'),
+                'days_in_month' => $startDate->daysInMonth,
+            ],
+            'schedule' => $schedule,
+            'records' => $formattedRecords,
+        ]);
+    }
+
+    /**
+     * Save employee self-encoded workload undertaken for Contractual and Honorarium personnel via ERMS.
+     */
+    public function ermsSaveAccomplishment(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'employee_control_no' => ['required', 'string', 'max:64'],
+            'entries' => ['required', 'array', 'min:1', 'max:31'],
+            'entries.*.date' => ['required', 'date_format:Y-m-d'],
+            'entries.*.workload' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        $controlNo = trim((string) $validated['employee_control_no']);
+        $employee = HrisEmployee::findByControlNo($controlNo, true)
+            ?? HrisEmployee::findByControlNo($controlNo, false);
+        if (! $employee) {
+            return response()->json([
+                'message' => 'Employee not found in active HRIS records.',
+            ], 404);
+        }
+
+        $canonicalControlNo = (string) ($employee->control_no ?? $controlNo);
+
+        $eligibilityService = $this->leaveEligibilityService ?? app(LeaveEligibilityService::class);
+        $denied = $eligibilityService->assertErmsEmployeeIsPulled(
+            $canonicalControlNo,
+            fn (string $no): array => $this->dtrService->resolveControlNoVariants($no, $canonicalControlNo)
+        );
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        $employmentStatus = strtoupper(trim((string) ($employee->status ?? '')));
+        if (! in_array($employmentStatus, ['CONTRACTUAL', 'HONORARIUM'], true)) {
+            return response()->json([
+                'message' => 'Workload encoding is only available for Contractual and Honorarium employees.',
+            ], 403);
+        }
+
+        $entriesByDate = [];
+        foreach ($validated['entries'] as $entry) {
+            $dateStr = (string) $entry['date'];
+            $trimmedWorkload = trim((string) ($entry['workload'] ?? ''));
+            $entriesByDate[$dateStr] = $trimmedWorkload !== '' ? $trimmedWorkload : null;
+        }
+
+        $variants = $this->dtrService->resolveControlNoVariants($controlNo, $canonicalControlNo);
+        $schedule = $this->dtrService->resolveSchedule($canonicalControlNo, $variants);
+
+        $savedRecords = DB::connection('bio')->transaction(function () use (
+            $canonicalControlNo,
+            $variants,
+            $employee,
+            $schedule,
+            $entriesByDate
+        ): array {
+            $saved = [];
+
+            foreach ($entriesByDate as $dateStr => $normalizedValue) {
+                $dtr = DailyTimeRecord::query()
+                    ->whereIn('employee_control_no', $variants)
+                    ->where('record_date', $dateStr)
+                    ->first();
+
+                if ($dtr === null) {
+                    if ($normalizedValue === null) {
+                        continue;
+                    }
+
+                    $dtr = $this->dtrService->calculateForEmployeeDate(
+                        $canonicalControlNo,
+                        $dateStr,
+                        null,
+                        $employee,
+                        $schedule
+                    );
+                } elseif ($dtr->employee_control_no !== $canonicalControlNo) {
+                    $dtr = $this->dtrService->calculateForEmployeeDate(
+                        $canonicalControlNo,
+                        $dateStr,
+                        null,
+                        $employee,
+                        $schedule
+                    );
+                }
+
+                $dtr->workload_undertaken = $normalizedValue;
+                $dtr->save();
+
+                $saved[] = [
+                    'record_date' => substr((string) $dtr->record_date, 0, 10),
+                    'workload_undertaken' => $dtr->workload_undertaken,
+                ];
+            }
+
+            return $saved;
+        });
+
+        return response()->json([
+            'message' => 'Workload saved successfully.',
+            'records' => $savedRecords,
+        ]);
+    }
 
     /**
      * Get monthly DTR records for a specific employee formatted for CSC Form 48.
@@ -1256,5 +1488,28 @@ class DailyTimeRecordController extends Controller
         }
 
         return ! in_array($slotKey, $adjusted, true);
+    }
+
+    /**
+     * Convert an HH:MM[:SS] time string into total minutes from midnight (ignoring seconds).
+     */
+    private function timeStringToMinutes(?string $time): ?int
+    {
+        if ($time === null) {
+            return null;
+        }
+
+        $trimmed = trim($time);
+        if ($trimmed === '' || ! preg_match('/^(\d{1,2}):(\d{2})(?::\d{2})?$/', $trimmed, $matches)) {
+            return null;
+        }
+
+        $hours = (int) $matches[1];
+        $minutes = (int) $matches[2];
+        if ($hours > 23 || $minutes > 59) {
+            return null;
+        }
+
+        return ($hours * 60) + $minutes;
     }
 }
