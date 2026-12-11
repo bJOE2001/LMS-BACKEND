@@ -4,7 +4,6 @@ namespace Tests\Feature;
 
 use App\Models\Attendance\AttendanceRawLog;
 use App\Models\Attendance\BiometricDevice;
-use App\Models\Attendance\DailyTimeRecord;
 use App\Models\Department;
 use App\Models\DepartmentAdmin;
 use App\Models\HRAccount;
@@ -12,8 +11,6 @@ use App\Models\HrisEmployee;
 use App\Models\HrisOffice;
 use App\Models\HRModulePermission;
 use App\Models\WorkScheduleSetting;
-use App\Services\Attendance\AttendanceBatchIngestService;
-use App\Services\Attendance\DtrCalculationService;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Config;
@@ -434,7 +431,7 @@ class AttendanceLogControllerTest extends TestCase
         ]);
         HRModulePermission::query()->create([
             'hr_account_id' => $this->authorizedHrAccount->id,
-            'module_key' => 'employee_management',
+            'module_key' => 'attendance_logs',
         ]);
 
         $this->restrictedHrAccount = HRAccount::query()->create([
@@ -535,208 +532,6 @@ class AttendanceLogControllerTest extends TestCase
             'sync_source' => 'USB_IMPORT',
             'processed_at' => '2026-11-13 17:02:30',
         ]);
-    }
-
-    public function test_it_requires_authorized_hr_account_and_validates_void_and_restore_requests(): void
-    {
-        $log = AttendanceRawLog::query()->firstOrFail();
-
-        $this->postJson("/api/hr/attendance-logs/{$log->id}/void", [
-            'void_reason' => 'Accidental punch',
-        ])->assertStatus(401);
-
-        $departmentAdmin = DepartmentAdmin::query()->create([
-            'department_id' => $this->chrmoDepartment->id,
-            'full_name' => 'Dept Admin',
-            'username' => 'dept_admin_void',
-            'password' => 'secret',
-            'must_change_password' => false,
-        ]);
-
-        Sanctum::actingAs($departmentAdmin);
-        $this->postJson("/api/hr/attendance-logs/{$log->id}/void", [
-            'void_reason' => 'Accidental punch',
-        ])->assertStatus(403);
-
-        Sanctum::actingAs($this->restrictedHrAccount);
-        $this->postJson("/api/hr/attendance-logs/{$log->id}/void", [
-            'void_reason' => 'Accidental punch',
-        ])->assertStatus(403);
-
-        Sanctum::actingAs($this->authorizedHrAccount);
-        $this->postJson("/api/hr/attendance-logs/{$log->id}/void", [
-            'void_reason' => 'no',
-        ])->assertStatus(422)
-            ->assertJsonValidationErrors(['void_reason']);
-
-        $this->postJson('/api/hr/attendance-logs/999999/void', [
-            'void_reason' => 'Accidental punch',
-        ])->assertStatus(404);
-
-        $this->postJson("/api/hr/attendance-logs/{$log->id}/restore")
-            ->assertStatus(422)
-            ->assertJsonPath('message', 'Punch log is not voided.');
-    }
-
-    public function test_it_voids_a_punch_recalculates_dtr_filters_by_status_and_restores(): void
-    {
-        Sanctum::actingAs($this->authorizedHrAccount);
-
-        $mistakePunch = AttendanceRawLog::query()->create([
-            'device_serial_number' => 'SN-CHRMO-01',
-            'biometric_pin' => '123',
-            'employee_control_no' => '00123',
-            'punch_time' => '2026-11-16 07:30:00',
-            'punch_state' => AttendanceRawLog::STATE_CHECK_IN,
-            'verify_type' => AttendanceRawLog::VERIFY_FINGERPRINT,
-            'sync_source' => 'ADMS',
-        ]);
-
-        $actualArrival = AttendanceRawLog::query()->create([
-            'device_serial_number' => 'SN-CHRMO-01',
-            'biometric_pin' => '123',
-            'employee_control_no' => '00123',
-            'punch_time' => '2026-11-16 08:15:00',
-            'punch_state' => AttendanceRawLog::STATE_CHECK_IN,
-            'verify_type' => AttendanceRawLog::VERIFY_FINGERPRINT,
-            'sync_source' => 'ADMS',
-        ]);
-
-        AttendanceRawLog::query()->create([
-            'device_serial_number' => 'SN-CHRMO-01',
-            'biometric_pin' => '123',
-            'employee_control_no' => '00123',
-            'punch_time' => '2026-11-16 17:05:00',
-            'punch_state' => AttendanceRawLog::STATE_CHECK_OUT,
-            'verify_type' => AttendanceRawLog::VERIFY_FINGERPRINT,
-            'sync_source' => 'ADMS',
-        ]);
-
-        /** @var DtrCalculationService $dtrService */
-        $dtrService = app(DtrCalculationService::class);
-        $beforeDtr = $dtrService->calculateForEmployeeDate('00123', '2026-11-16');
-        $this->assertSame('07:30:00', $beforeDtr->am_arrival);
-        $this->assertSame(0, (int) $beforeDtr->late_minutes);
-
-        // Void the accidental 07:30 punch
-        $this->postJson("/api/hr/attendance-logs/{$mistakePunch->id}/void", [
-            'void_reason' => 'Employee double-punched outside shift',
-        ])->assertOk()
-            ->assertJsonPath('dtr_recalculated', true)
-            ->assertJsonPath('dtr_is_adjusted', false)
-            ->assertJsonPath('log.is_voided', true)
-            ->assertJsonPath('log.void_reason', 'Employee double-punched outside shift')
-            ->assertJsonPath('log.voided_by_name', 'Authorized HR');
-
-        // Double-void returns 422
-        $this->postJson("/api/hr/attendance-logs/{$mistakePunch->id}/void", [
-            'void_reason' => 'Again',
-        ])->assertStatus(422);
-
-        // DTR recalculated cleanly without the voided punch
-        $afterVoidDtr = DailyTimeRecord::query()
-            ->where('employee_control_no', '00123')
-            ->where('record_date', '2026-11-16')
-            ->firstOrFail();
-        $this->assertSame('08:15:00', $afterVoidDtr->am_arrival);
-        $this->assertSame(15, (int) $afterVoidDtr->late_minutes);
-        $this->assertNotNull($actualArrival->fresh()->processed_at);
-
-        // Default status (all) includes both active and voided logs; active excludes voided; voided shows only voided
-        $this->getJson('/api/hr/attendance-logs?start_date=2026-11-16&end_date=2026-11-16')
-            ->assertOk()
-            ->assertJsonPath('total', 3);
-
-        $this->getJson('/api/hr/attendance-logs?start_date=2026-11-16&end_date=2026-11-16&status=active')
-            ->assertOk()
-            ->assertJsonPath('total', 2);
-
-        $this->getJson('/api/hr/attendance-logs?status=voided')
-            ->assertOk()
-            ->assertJsonPath('total', 1)
-            ->assertJsonPath('logs.0.id', $mistakePunch->id)
-            ->assertJsonPath('logs.0.is_voided', true)
-            ->assertJsonPath('logs.0.void_reason', 'Employee double-punched outside shift')
-            ->assertJsonPath('logs.0.voided_by_name', 'Authorized HR');
-
-        $this->getJson('/api/hr/attendance-logs?start_date=2026-11-16&end_date=2026-11-16&status=all')
-            ->assertOk()
-            ->assertJsonPath('total', 3);
-
-        // Restore the punch and verify DTR updates back
-        $this->postJson("/api/hr/attendance-logs/{$mistakePunch->id}/restore")
-            ->assertOk()
-            ->assertJsonPath('dtr_recalculated', true)
-            ->assertJsonPath('log.is_voided', false)
-            ->assertJsonPath('log.voided_at', null)
-            ->assertJsonPath('log.void_reason', null);
-
-        $afterRestoreDtr = $afterVoidDtr->fresh();
-        $this->assertSame('07:30:00', $afterRestoreDtr->am_arrival);
-        $this->assertSame(0, (int) $afterRestoreDtr->late_minutes);
-    }
-
-    public function test_it_preserves_manual_dtr_adjustment_when_voiding_and_blocks_zombie_reimport(): void
-    {
-        Sanctum::actingAs($this->authorizedHrAccount);
-
-        $punch = AttendanceRawLog::query()->create([
-            'device_serial_number' => 'SN-CHRMO-01',
-            'biometric_pin' => '123',
-            'employee_control_no' => '00123',
-            'punch_time' => '2026-11-17 09:10:00',
-            'punch_state' => AttendanceRawLog::STATE_CHECK_IN,
-            'verify_type' => AttendanceRawLog::VERIFY_FINGERPRINT,
-            'sync_source' => 'ADMS',
-        ]);
-
-        DailyTimeRecord::query()->create([
-            'employee_control_no' => '00123',
-            'department_id' => $this->chrmoDepartment->id,
-            'record_date' => '2026-11-17',
-            'day_of_week' => 'Tuesday',
-            'am_arrival' => '08:00:00',
-            'am_departure' => '12:00:00',
-            'pm_arrival' => '13:00:00',
-            'pm_departure' => '17:00:00',
-            'late_minutes' => 0,
-            'undertime_minutes' => 0,
-            'rendered_hours' => 8.00,
-            'status' => DailyTimeRecord::STATUS_OFFICIAL_BUSINESS,
-            'is_adjusted' => true,
-            'adjustment_reason' => DailyTimeRecord::STATUS_OFFICIAL_BUSINESS,
-            'adjustment_remarks' => 'Approved OB slip',
-            'adjusted_by_admin_id' => 1,
-        ]);
-
-        $this->postJson("/api/hr/attendance-logs/{$punch->id}/void", [
-            'void_reason' => 'Wrong biometric punch',
-        ])->assertOk()
-            ->assertJsonPath('dtr_recalculated', true)
-            ->assertJsonPath('dtr_is_adjusted', true);
-
-        $preservedDtr = DailyTimeRecord::query()
-            ->where('employee_control_no', '00123')
-            ->where('record_date', '2026-11-17')
-            ->firstOrFail();
-        $this->assertTrue((bool) $preservedDtr->is_adjusted);
-        $this->assertSame('08:00:00', $preservedDtr->am_arrival);
-
-        // Anti-zombie check: re-syncing the exact same pin + punch_time must treat it as duplicate and keep it voided
-        /** @var AttendanceBatchIngestService $ingest */
-        $ingest = app(AttendanceBatchIngestService::class);
-
-        $result = $ingest->ingestBatch([[
-            'pin' => '123',
-            'punch_time' => '2026-11-17 09:10:00',
-            'punch_state' => AttendanceRawLog::STATE_CHECK_IN,
-            'verify_type' => AttendanceRawLog::VERIFY_FINGERPRINT,
-            'raw_payload' => 'reimported',
-        ]], 'SN-CHRMO-01', 'ADMS');
-
-        $this->assertSame(0, $result['imported']);
-        $this->assertSame(1, $result['duplicates']);
-        $this->assertNotNull($punch->fresh()->voided_at);
     }
 
     public function test_it_handles_broad_search_matching_over_1100_employees(): void

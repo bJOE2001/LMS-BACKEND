@@ -328,6 +328,115 @@ class HrisEmployee
         }
     }
 
+    /**
+     * Batch resolve charges for multiple employees from xService for a given period or latest record.
+     *
+     * @param  array<int, string>  $controlNos
+     * @return array<string, string> Map keyed by normalized control_no (and raw trimmed control_no)
+     */
+    public static function chargesByControlNos(array $controlNos, ?string $startDate = null, ?string $endDate = null): array
+    {
+        $normalizedInputMap = [];
+        foreach ($controlNos as $rawControlNo) {
+            $trimmed = trim((string) $rawControlNo);
+            if ($trimmed === '') {
+                continue;
+            }
+            $normalized = self::normalizeControlNoInt($trimmed) ?? $trimmed;
+            $normalizedInputMap[$normalized] = $trimmed;
+        }
+
+        if ($normalizedInputMap === []) {
+            return [];
+        }
+
+        $lookupValues = self::controlNoLookupValues(array_values($normalizedInputMap));
+        if ($lookupValues === []) {
+            return [];
+        }
+
+        $driver = DB::connection(self::HR_CONNECTION)->getDriverName();
+        $controlSelectSql = $driver === 'sqlsrv'
+            ? 'LTRIM(RTRIM(CONVERT(VARCHAR(64), xs.ControlNo))) as control_no'
+            : 'TRIM(xs.ControlNo) as control_no';
+        $chargesSelectSql = $driver === 'sqlsrv'
+            ? 'LTRIM(RTRIM(CONVERT(VARCHAR(255), xs.Charges))) as charges'
+            : 'TRIM(xs.Charges) as charges';
+        $nonEmptyChargesSql = $driver === 'sqlsrv'
+            ? "LTRIM(RTRIM(CONVERT(VARCHAR(255), xs.Charges))) <> ''"
+            : "TRIM(xs.Charges) <> ''";
+
+        $resolvedByNormalized = [];
+
+        try {
+            $chunks = array_chunk($lookupValues, 150);
+
+            if ($startDate && $endDate) {
+                foreach ($chunks as $chunk) {
+                    $query = DB::connection(self::HR_CONNECTION)
+                        ->table(self::SERVICE_TABLE.' as xs')
+                        ->whereNotNull('xs.Charges')
+                        ->whereRaw($nonEmptyChargesSql)
+                        ->where(function ($q) use ($startDate, $endDate): void {
+                            $q->where('xs.FromDate', '<=', $endDate.' 23:59:59')
+                                ->where('xs.ToDate', '>=', $startDate.' 00:00:00');
+                        })
+                        ->orderBy('xs.FromDate', 'desc')
+                        ->selectRaw("{$controlSelectSql}, {$chargesSelectSql}");
+
+                    self::applyLiteralControlNoFilter($query, 'xs.ControlNo', $chunk);
+
+                    foreach ($query->get() as $row) {
+                        $normKey = self::normalizeControlNoInt($row->control_no ?? null) ?? trim((string) ($row->control_no ?? ''));
+                        $charge = trim((string) ($row->charges ?? ''));
+                        if ($normKey !== '' && $charge !== '' && ! isset($resolvedByNormalized[$normKey])) {
+                            $resolvedByNormalized[$normKey] = $charge;
+                        }
+                    }
+                }
+            }
+
+            $missingOriginals = [];
+            foreach ($normalizedInputMap as $normKey => $orig) {
+                if (! isset($resolvedByNormalized[$normKey])) {
+                    $missingOriginals[] = $orig;
+                }
+            }
+
+            if ($missingOriginals !== []) {
+                $missingLookups = self::controlNoLookupValues($missingOriginals);
+                foreach (array_chunk($missingLookups, 150) as $chunk) {
+                    $fallbackQuery = DB::connection(self::HR_CONNECTION)
+                        ->table(self::SERVICE_TABLE.' as xs')
+                        ->whereNotNull('xs.Charges')
+                        ->whereRaw($nonEmptyChargesSql)
+                        ->orderBy('xs.FromDate', 'desc')
+                        ->selectRaw("{$controlSelectSql}, {$chargesSelectSql}");
+
+                    self::applyLiteralControlNoFilter($fallbackQuery, 'xs.ControlNo', $chunk);
+
+                    foreach ($fallbackQuery->get() as $row) {
+                        $normKey = self::normalizeControlNoInt($row->control_no ?? null) ?? trim((string) ($row->control_no ?? ''));
+                        $charge = trim((string) ($row->charges ?? ''));
+                        if ($normKey !== '' && $charge !== '' && ! isset($resolvedByNormalized[$normKey])) {
+                            $resolvedByNormalized[$normKey] = $charge;
+                        }
+                    }
+                }
+            }
+
+            return $resolvedByNormalized;
+        } catch (Throwable $e) {
+            self::reportFailure('chargesByControlNos', $e, [
+                'count' => count($normalizedInputMap),
+                'start_date' => $startDate,
+                'end_date' => $endDate,
+            ]);
+
+            return [];
+        }
+    }
+
     private static function orderedQuery(?bool $activeOnly = null, bool $includeOfficeAcronym = true): Builder
     {
         return self::query($activeOnly, $includeOfficeAcronym)

@@ -5,11 +5,8 @@ namespace App\Http\Controllers\Attendance;
 use App\Http\Controllers\Controller;
 use App\Models\Attendance\AttendanceRawLog;
 use App\Models\Attendance\BiometricDevice;
-use App\Models\Attendance\DailyTimeRecord;
-use App\Models\HRAccount;
 use App\Models\HrisEmployee;
 use App\Models\HrisOffice;
-use App\Services\Attendance\DtrCalculationService;
 use App\Traits\FiltersEmployeeControlNos;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
@@ -108,113 +105,6 @@ class AttendanceLogController extends Controller
                 'devices' => $deviceDirectory['device_options'],
                 'offices' => $deviceDirectory['office_options'],
             ],
-        ]);
-    }
-
-    /**
-     * Soft-void an erroneous raw biometric punch and recalculate that employee's DTR.
-     */
-    public function voidLog(
-        Request $request,
-        int $id,
-        DtrCalculationService $dtrCalculationService
-    ): JsonResponse {
-        $user = $request->user();
-        if (! ($user instanceof HRAccount)) {
-            abort(403, 'Unauthorized.');
-        }
-
-        $validated = $request->validate([
-            'void_reason' => ['required', 'string', 'min:3', 'max:255'],
-        ]);
-
-        $reason = trim((string) $validated['void_reason']);
-        if (mb_strlen($reason) < 3) {
-            return response()->json([
-                'message' => 'Void reason must be at least 3 characters.',
-                'errors' => [
-                    'void_reason' => ['Void reason must be at least 3 characters.'],
-                ],
-            ], 422);
-        }
-
-        $log = AttendanceRawLog::query()->find($id);
-        if (! $log) {
-            return response()->json(['message' => 'Punch log not found.'], 404);
-        }
-
-        if ($log->isVoided()) {
-            return response()->json(['message' => 'Punch log is already voided.'], 422);
-        }
-
-        $log->update([
-            'voided_at' => now(),
-            'voided_by_hr_account_id' => $user->id,
-            'void_reason' => $reason,
-        ]);
-
-        $log->refresh();
-        $dtr = $this->recalculateDtrForLog($log, $dtrCalculationService);
-        $isAdjusted = (bool) ($dtr?->is_adjusted ?? false);
-
-        $message = $isAdjusted
-            ? 'Punch log voided. Note: this date has a manual DTR adjustment that was preserved.'
-            : ($dtr !== null
-                ? 'Punch log voided and DTR recalculated.'
-                : 'Punch log voided.');
-
-        return response()->json([
-            'message' => $message,
-            'log' => $this->formatSingleLog($log),
-            'dtr_recalculated' => $dtr !== null,
-            'dtr_is_adjusted' => $isAdjusted,
-        ]);
-    }
-
-    /**
-     * Restore a previously voided raw biometric punch and recalculate that employee's DTR.
-     */
-    public function restoreLog(
-        Request $request,
-        int $id,
-        DtrCalculationService $dtrCalculationService
-    ): JsonResponse {
-        $user = $request->user();
-        if (! ($user instanceof HRAccount)) {
-            abort(403, 'Unauthorized.');
-        }
-
-        $log = AttendanceRawLog::query()->find($id);
-        if (! $log) {
-            return response()->json(['message' => 'Punch log not found.'], 404);
-        }
-
-        if (! $log->isVoided()) {
-            return response()->json(['message' => 'Punch log is not voided.'], 422);
-        }
-
-        $log->update([
-            'voided_at' => null,
-            'voided_by_hr_account_id' => null,
-            'void_reason' => null,
-        ]);
-
-        $log->refresh();
-        $dtr = $this->recalculateDtrForLog($log, $dtrCalculationService);
-        $log->refresh();
-        $isAdjusted = (bool) ($dtr?->is_adjusted ?? false);
-
-        $message = $isAdjusted
-            ? 'Punch log restored. Note: this date has a manual DTR adjustment that was preserved.'
-            : ($dtr !== null
-                ? 'Punch log restored and DTR recalculated.'
-                : 'Punch log restored.');
-
-        return response()->json([
-            'message' => $message,
-            'log' => $this->formatSingleLog($log),
-            'dtr_recalculated' => $dtr !== null,
-            'dtr_is_adjusted' => $isAdjusted,
         ]);
     }
 
@@ -467,75 +357,6 @@ class AttendanceLogController extends Controller
         }
 
         return HrisEmployee::directoryByControlNos($controlNos);
-    }
-
-    /**
-     * Format a single raw log with device, HRIS employee, and void actor metadata.
-     *
-     * @return array<string, mixed>
-     */
-    private function formatSingleLog(AttendanceRawLog $log): array
-    {
-        $devices = $log->device_serial_number
-            ? BiometricDevice::query()
-                ->with(['department:id,name'])
-                ->where('serial_number', $log->device_serial_number)
-                ->get()
-            : collect();
-
-        $deviceDirectory = $this->buildDeviceDirectory($devices);
-        $singleCollection = collect([$log]);
-        $employeeDirectory = $this->loadEmployeeDirectoryForLogs($singleCollection);
-        $voidedByNames = $this->loadVoidedByNames($singleCollection);
-
-        return $this->formatAttendanceLog(
-            $log,
-            $deviceDirectory['by_serial'],
-            $employeeDirectory,
-            $voidedByNames
-        );
-    }
-
-    /**
-     * Recalculate the DTR for the date of a voided or restored punch when a valid employee or DTR exists.
-     */
-    private function recalculateDtrForLog(
-        AttendanceRawLog $log,
-        DtrCalculationService $dtrCalculationService
-    ): ?DailyTimeRecord {
-        if ($log->punch_time === null) {
-            return null;
-        }
-
-        $candidate = trim((string) ($log->employee_control_no ?: $log->biometric_pin ?: ''));
-        if ($candidate === '') {
-            return null;
-        }
-
-        $punchDate = $log->punch_time->format('Y-m-d');
-        $employee = HrisEmployee::findByControlNo($candidate, true)
-            ?? HrisEmployee::findByControlNo($candidate, false);
-        $canonicalControlNo = $employee?->control_no ?? trim((string) ($log->employee_control_no ?? ''));
-
-        if ($canonicalControlNo === '') {
-            $variants = $dtrCalculationService->resolveControlNoVariants($candidate);
-            $hasExistingDtr = DailyTimeRecord::query()
-                ->whereIn('employee_control_no', $variants)
-                ->where('record_date', $punchDate)
-                ->exists();
-
-            if (! $hasExistingDtr) {
-                return null;
-            }
-
-            $canonicalControlNo = $candidate;
-        }
-
-        return $dtrCalculationService->calculateForEmployeeDate(
-            $canonicalControlNo,
-            $punchDate,
-            cachedEmployee: $employee
-        );
     }
 
     /**

@@ -5,20 +5,16 @@ namespace App\Http\Controllers\Leave;
 use App\Http\Controllers\Controller;
 use App\Models\Attendance\AttendanceRawLog;
 use App\Models\Attendance\DailyTimeRecord;
-use App\Models\DepartmentAdmin;
 use App\Models\HRAccount;
 use App\Models\HrisEmployee;
 use App\Models\HrisOffice;
 use App\Models\Leave\COCApplication;
 use App\Models\Leave\LeaveApplication;
-use App\Models\Leave\LeaveApplicationLog;
-use App\Models\Leave\LeaveApplicationUpdateRequest;
-use App\Models\Leave\LeaveBalance;
-use App\Models\Leave\LeaveType;
 use App\Traits\FiltersEmployeeControlNos;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 /**
  * HR Dashboard — organisation-wide leave application statistics.
@@ -38,52 +34,78 @@ class HRDashboardController extends Controller
             return response()->json(['message' => 'Only HR accounts can access this endpoint.'], 403);
         }
 
-        $applications = LeaveApplication::with(['leaveType', 'applicantAdmin.department', 'updateRequests', 'logs'])
-            ->where('status', '!=', LeaveApplication::STATUS_PENDING_ADMIN)
-            ->orderByDesc('created_at')
-            ->get();
-        $applications = $applications
-            ->reject(fn (LeaveApplication $application): bool => $this->isCancelledLeaveApplication($application))
+        [$fromIso, $toIso, $rangeStart, $rangeEndExclusive] = $this->resolveDashboardKpiRange($request);
+        $cancelledLogAppIdLookup = $this->fetchCancelledLogApplicationIdLookup();
+
+        $kpiLeaveApps = DB::table('tblLeaveApplications')
+            ->whereNotIn('status', [
+                LeaveApplication::STATUS_PENDING_ADMIN,
+                LeaveApplication::STATUS_CANCELLED,
+            ])
+            ->when($rangeStart !== null && $rangeEndExclusive !== null, function ($query) use ($rangeStart, $rangeEndExclusive): void {
+                $query->where('created_at', '>=', $rangeStart)
+                    ->where('created_at', '<', $rangeEndExclusive);
+            })
+            ->get(['id', 'employee_control_no', 'status', 'remarks'])
+            ->reject(fn (object $row): bool => $this->isCancelledApplicationRow($row, $cancelledLogAppIdLookup))
             ->values();
 
         $cocApplications = COCApplication::query()
-            ->select(['id', 'status', 'admin_reviewed_at'])
+            ->select(['id', 'employee_control_no', 'status', 'admin_reviewed_at'])
             ->where(function ($query): void {
                 $query
                     ->where('status', '!=', COCApplication::STATUS_PENDING)
                     ->orWhereNotNull('admin_reviewed_at');
             })
-            ->orderByDesc('created_at')
+            ->when($rangeStart !== null && $rangeEndExclusive !== null, function ($query) use ($rangeStart, $rangeEndExclusive): void {
+                $query->where('created_at', '>=', $rangeStart)
+                    ->where('created_at', '<', $rangeEndExclusive);
+            })
             ->get();
 
-        $pendingHR = $applications->where('status', LeaveApplication::STATUS_PENDING_HR)->count()
+        $pendingHR = $kpiLeaveApps->where('status', LeaveApplication::STATUS_PENDING_HR)->count()
             + $cocApplications->filter(fn (COCApplication $app): bool => $this->deriveCocRawStatus($app) === 'PENDING_HR')->count();
-        $totalApproved = $applications->where('status', LeaveApplication::STATUS_APPROVED)->count()
+        $totalApproved = $kpiLeaveApps->where('status', LeaveApplication::STATUS_APPROVED)->count()
             + $cocApplications->where('status', COCApplication::STATUS_APPROVED)->count();
-        $totalRejected = $applications->where('status', LeaveApplication::STATUS_REJECTED)->count()
+        $totalRejected = $kpiLeaveApps->where('status', LeaveApplication::STATUS_REJECTED)->count()
             + $cocApplications->where('status', COCApplication::STATUS_REJECTED)->count();
-        $totalRecalled = $applications->where('status', LeaveApplication::STATUS_RECALLED)->count();
-        $totalApplications = $applications->count() + $cocApplications->count();
+        $totalRecalled = $kpiLeaveApps->where('status', LeaveApplication::STATUS_RECALLED)->count();
+        $totalApplications = $kpiLeaveApps->count() + $cocApplications->count();
+
+        $trendYear = (int) now()->year;
+        $trendYearStart = sprintf('%04d-01-01 00:00:00', $trendYear);
+        $trendYearEndExclusive = sprintf('%04d-01-01 00:00:00', $trendYear + 1);
+
+        $trendApplications = DB::table('tblLeaveApplications as la')
+            ->leftJoin('tblLeaveTypes as lt', 'lt.id', '=', 'la.leave_type_id')
+            ->leftJoin('tblDepartmentAdmins as da', 'da.id', '=', 'la.applicant_admin_id')
+            ->leftJoin('tblDepartments as d', 'd.id', '=', 'da.department_id')
+            ->where('la.status', LeaveApplication::STATUS_APPROVED)
+            ->where('la.created_at', '>=', $trendYearStart)
+            ->where('la.created_at', '<', $trendYearEndExclusive)
+            ->get([
+                'la.id',
+                'la.employee_control_no',
+                'la.status',
+                'la.remarks',
+                'la.created_at',
+                'lt.name as leave_type_name',
+                'd.name as admin_dept_name',
+            ])
+            ->reject(fn (object $row): bool => $this->isCancelledApplicationRow($row, $cancelledLogAppIdLookup))
+            ->values();
+
         $employeeDirectoryByControlNo = $this->buildEmployeeDirectory(
-            $applications
+            $kpiLeaveApps
                 ->pluck('employee_control_no')
                 ->concat($cocApplications->pluck('employee_control_no'))
+                ->concat($trendApplications->pluck('employee_control_no'))
                 ->all()
         );
         $employeeStatusByControlNo = $this->buildEmployeeStatusDirectory($employeeDirectoryByControlNo);
-        $leaveBalanceDirectory = $this->buildLeaveBalanceDirectory($applications);
         $activeEmployeeCount = HrisEmployee::countCached(true);
-        $manpowerToday = $this->buildDailyManpowerSnapshot($applications, $activeEmployeeCount);
-
-        $formatted = $applications->map(
-            fn ($app) => $this->formatApplication(
-                $app,
-                $employeeDirectoryByControlNo,
-                $employeeStatusByControlNo,
-                $leaveBalanceDirectory
-            )
-        );
-        $analytics = $this->buildDashboardTrendAnalytics($applications);
+        $manpowerToday = $this->buildDailyManpowerSnapshot($activeEmployeeCount, $cancelledLogAppIdLookup);
+        $analytics = $this->buildDashboardTrendAnalytics($trendApplications, $employeeDirectoryByControlNo, $trendYear);
 
         return response()->json([
             'total_count' => $totalApplications,
@@ -93,7 +115,7 @@ class HRDashboardController extends Controller
             'recalled_count' => $totalRecalled,
             'kpi_breakdown' => [
                 'total' => $this->buildEmploymentStatusBreakdown(
-                    $applications->concat($cocApplications),
+                    $kpiLeaveApps->concat($cocApplications),
                     $employeeStatusByControlNo
                 ),
             ],
@@ -101,14 +123,79 @@ class HRDashboardController extends Controller
             'on_leave_today' => $manpowerToday['on_leave_count'],
             'manpower_today' => $manpowerToday,
             'active_employees' => $activeEmployeeCount,
-            'applications' => $formatted,
+            'filters' => [
+                'from' => $fromIso,
+                'to' => $toIso,
+            ],
+            'applications' => [],
         ]);
+    }
+
+    /**
+     * Resolve optional KPI date-range query params into inclusive ISO dates and SQL bounds.
+     *
+     * @return array{0: ?string, 1: ?string, 2: ?string, 3: ?string}
+     */
+    private function resolveDashboardKpiRange(Request $request): array
+    {
+        $fromIso = $this->fastIsoDate($request->query('from'));
+        $toIso = $this->fastIsoDate($request->query('to'));
+
+        if ($fromIso === null && $toIso === null) {
+            return [null, null, null, null];
+        }
+
+        $resolvedFrom = $fromIso ?? $toIso;
+        $resolvedTo = $toIso ?? $fromIso;
+
+        if ($resolvedFrom > $resolvedTo) {
+            [$resolvedFrom, $resolvedTo] = [$resolvedTo, $resolvedFrom];
+        }
+
+        $rangeStart = $resolvedFrom.' 00:00:00';
+        $rangeEndExclusive = CarbonImmutable::parse($resolvedTo)->addDay()->format('Y-m-d').' 00:00:00';
+
+        return [$resolvedFrom, $resolvedTo, $rangeStart, $rangeEndExclusive];
+    }
+
+    /**
+     * @param  array<int, true>  $cancelledLogAppIdLookup
+     */
+    private function isCancelledApplicationRow(object $row, array $cancelledLogAppIdLookup): bool
+    {
+        if (isset($cancelledLogAppIdLookup[(int) ($row->id ?? 0)])) {
+            return true;
+        }
+
+        return (bool) preg_match('/^cancelled\b/i', trim((string) ($row->remarks ?? '')));
+    }
+
+    /**
+     * Fetch IDs of leave applications that have a cancellation log entry.
+     *
+     * @return array<int, true>
+     */
+    private function fetchCancelledLogApplicationIdLookup(): array
+    {
+        $lookup = [];
+
+        $logs = DB::table('tblLeaveApplicationLogs')
+            ->whereRaw("LTRIM(COALESCE(remarks, '')) LIKE 'cancelled%'")
+            ->get(['leave_application_id', 'remarks']);
+
+        foreach ($logs as $log) {
+            if ((bool) preg_match('/^cancelled\b/i', trim((string) ($log->remarks ?? '')))) {
+                $lookup[(int) $log->leave_application_id] = true;
+            }
+        }
+
+        return $lookup;
     }
 
     /**
      * Compute Present / Absent / On Leave daily manpower counts out of active employees.
      *
-     * @param  \Illuminate\Support\Collection<int, LeaveApplication>  $applications
+     * @param  array<int, true>  $cancelledLogAppIdLookup
      * @return array{
      *     date: string,
      *     total_active: int,
@@ -120,7 +207,7 @@ class HRDashboardController extends Controller
      *     on_leave_percentage: float
      * }
      */
-    private function buildDailyManpowerSnapshot($applications, int $activeEmployeeCount): array
+    private function buildDailyManpowerSnapshot(int $activeEmployeeCount, array $cancelledLogAppIdLookup = []): array
     {
         $today = now()->toDateString();
         $totalActive = max($activeEmployeeCount, 0);
@@ -136,15 +223,32 @@ class HRDashboardController extends Controller
             return $unpadded !== '' ? $unpadded : '0';
         };
 
+        $todayApprovedLeaves = DB::table('tblLeaveApplications')
+            ->where('status', LeaveApplication::STATUS_APPROVED)
+            ->where(function ($query) use ($today): void {
+                $query->where(function ($rangeQuery) use ($today): void {
+                    $rangeQuery->where('start_date', '<=', $today)
+                        ->where('end_date', '>=', $today);
+                })->orWhere('selected_dates', 'like', '%'.$today.'%');
+            })
+            ->get(['id', 'employee_control_no', 'remarks', 'start_date', 'end_date', 'selected_dates']);
+
         $onLeaveKeys = [];
-        foreach ($applications as $app) {
-            if ($app->status !== LeaveApplication::STATUS_APPROVED) {
+        foreach ($todayApprovedLeaves as $app) {
+            if (isset($cancelledLogAppIdLookup[(int) $app->id])) {
+                continue;
+            }
+
+            if ((bool) preg_match('/^cancelled\b/i', trim((string) ($app->remarks ?? '')))) {
                 continue;
             }
 
             $isOnLeaveToday = false;
-            $selectedDates = is_array($app->selected_dates) ? $app->selected_dates : [];
-            if ($selectedDates !== []) {
+            $selectedDates = is_string($app->selected_dates) && $app->selected_dates !== ''
+                ? json_decode($app->selected_dates, true)
+                : (is_array($app->selected_dates) ? $app->selected_dates : []);
+
+            if (is_array($selectedDates) && $selectedDates !== []) {
                 foreach ($selectedDates as $selectedDate) {
                     if (substr(trim((string) $selectedDate), 0, 10) === $today) {
                         $isOnLeaveToday = true;
@@ -152,8 +256,8 @@ class HRDashboardController extends Controller
                     }
                 }
             } else {
-                $startStr = $app->start_date ? \Carbon\Carbon::parse($app->start_date)->toDateString() : null;
-                $endStr = $app->end_date ? \Carbon\Carbon::parse($app->end_date)->toDateString() : null;
+                $startStr = $this->fastIsoDate($app->start_date);
+                $endStr = $this->fastIsoDate($app->end_date);
                 if ($startStr && $endStr && $startStr <= $today && $endStr >= $today) {
                     $isOnLeaveToday = true;
                 }
@@ -179,10 +283,12 @@ class HRDashboardController extends Controller
                 DailyTimeRecord::STATUS_ON_LEAVE_PM,
                 DailyTimeRecord::STATUS_HALF_DAY,
             ];
-            $presentStatuses = [
-                DailyTimeRecord::STATUS_PRESENT,
-                DailyTimeRecord::STATUS_OFFICIAL_BUSINESS,
-                DailyTimeRecord::STATUS_PASS_SLIP,
+            $nonPresentStatuses = [
+                DailyTimeRecord::STATUS_ABSENT,
+                DailyTimeRecord::STATUS_PENDING,
+                DailyTimeRecord::STATUS_HOLIDAY,
+                DailyTimeRecord::STATUS_REST_DAY,
+                'RESTDAY',
             ];
 
             foreach ($todayDtrs as $dtr) {
@@ -196,9 +302,18 @@ class HRDashboardController extends Controller
                     || $dtr->pm_arrival !== null
                     || $dtr->pm_departure !== null;
 
-                if ($hasPunches || in_array($dtr->status, $presentStatuses, true)) {
+                $normalizedStatus = strtoupper(trim((string) ($dtr->status ?? '')));
+
+                if (
+                    $hasPunches
+                    || (
+                        $normalizedStatus !== ''
+                        && ! in_array($normalizedStatus, $leaveStatuses, true)
+                        && ! in_array($normalizedStatus, $nonPresentStatuses, true)
+                    )
+                ) {
                     $presentKeys[$key] = true;
-                } elseif (in_array($dtr->status, $leaveStatuses, true)) {
+                } elseif (in_array($normalizedStatus, $leaveStatuses, true)) {
                     $onLeaveKeys[$key] = true;
                 }
             }
@@ -359,30 +474,6 @@ class HRDashboardController extends Controller
         }
 
         return $app->admin_reviewed_at ? 'PENDING_HR' : 'PENDING_ADMIN';
-    }
-
-    private function isCancelledLeaveApplication(LeaveApplication $application): bool
-    {
-        if ($application->status === LeaveApplication::STATUS_CANCELLED) {
-            return true;
-        }
-
-        if ((bool) preg_match('/^cancelled\b/i', trim((string) ($application->remarks ?? '')))) {
-            return true;
-        }
-
-        if ($application->relationLoaded('logs')) {
-            return $application->logs
-                ->filter(fn ($log) => $log instanceof LeaveApplicationLog)
-                ->contains(
-                    fn (LeaveApplicationLog $log): bool => (bool) preg_match(
-                        '/^cancelled\b/i',
-                        trim((string) ($log->remarks ?? ''))
-                    )
-                );
-        }
-
-        return false;
     }
 
     private function normalizeDepartmentStatisticsGroupBy(string $groupBy): string
@@ -613,199 +704,202 @@ class HRDashboardController extends Controller
         };
     }
 
-    private function buildDashboardTrendAnalytics(iterable $applications): array
-    {
-        $trendYear = (int) now()->year;
+    /**
+     * Build annual leave trend analytics, including per-office leave-type breakdowns.
+     *
+     * @param  iterable<int, object>  $applications
+     * @param  array<string, object>  $employeeDirectoryByControlNo
+     * @return array{
+     *     trend_year: int,
+     *     monthly_leave_trend: array<int, int>,
+     *     leave_type_monthly_trend: array<string, array<int, int>>,
+     *     leave_type_monthly_trend_by_office: array<string, array<string, array<int, int>>>,
+     *     office_options: array<int, array{label: string, value: string}>
+     * }
+     */
+    private function buildDashboardTrendAnalytics(
+        iterable $applications,
+        array $employeeDirectoryByControlNo = [],
+        ?int $trendYear = null
+    ): array {
+        $trendYear ??= (int) now()->year;
         $monthlyTrend = array_fill(0, 12, 0);
         $leaveTypeMonthlyTrend = [];
+        $leaveTypeMonthlyTrendByOffice = [];
+        $officeLabelsByKey = [];
+        $missingEmployeeCache = [];
+        $officeAcronymCache = [];
 
         foreach ($applications as $application) {
-            if (! $application instanceof LeaveApplication) {
+            if (! is_object($application)) {
                 continue;
             }
 
-            if ($application->status !== LeaveApplication::STATUS_APPROVED) {
+            if (($application->status ?? null) !== LeaveApplication::STATUS_APPROVED) {
                 continue;
             }
 
-            $trendDate = $this->resolveDashboardTrendDate($application);
-            if (! $trendDate || (int) $trendDate->year !== $trendYear) {
+            $trendIso = $this->fastIsoDate($application->created_at ?? $application->start_date ?? null);
+            if ($trendIso === null) {
                 continue;
             }
 
-            $monthIndex = max(0, min(11, (int) $trendDate->month - 1));
+            $year = (int) substr($trendIso, 0, 4);
+            if ($year !== $trendYear) {
+                continue;
+            }
+
+            $monthIndex = max(0, min(11, (int) substr($trendIso, 5, 2) - 1));
             $monthlyTrend[$monthIndex]++;
 
-            $leaveTypeName = $this->resolveDashboardTrendLeaveTypeName($application);
+            $leaveTypeName = trim((string) ($application->leave_type_name ?? ''));
+            if ($leaveTypeName === '') {
+                $leaveTypeName = 'Unknown';
+            }
+
             if (! array_key_exists($leaveTypeName, $leaveTypeMonthlyTrend)) {
                 $leaveTypeMonthlyTrend[$leaveTypeName] = array_fill(0, 12, 0);
             }
 
             $leaveTypeMonthlyTrend[$leaveTypeName][$monthIndex]++;
+
+            $resolvedEmployee = $this->resolveCachedEmployee(
+                $application->employee_control_no ?? null,
+                $employeeDirectoryByControlNo,
+                $missingEmployeeCache
+            );
+
+            $rawOffice = trim((string) ($resolvedEmployee?->office ?? ($application->admin_dept_name ?? '')));
+            $office = $rawOffice !== '' ? $rawOffice : 'Unassigned';
+
+            if (! array_key_exists($office, $leaveTypeMonthlyTrendByOffice)) {
+                $leaveTypeMonthlyTrendByOffice[$office] = [];
+            }
+
+            if (! array_key_exists($leaveTypeName, $leaveTypeMonthlyTrendByOffice[$office])) {
+                $leaveTypeMonthlyTrendByOffice[$office][$leaveTypeName] = array_fill(0, 12, 0);
+            }
+
+            $leaveTypeMonthlyTrendByOffice[$office][$leaveTypeName][$monthIndex]++;
+
+            $rawEmpAcronym = trim((string) ($resolvedEmployee?->officeAcronym ?? ''));
+            $adminDeptName = trim((string) ($application->admin_dept_name ?? ''));
+            $acronymKey = $rawEmpAcronym.'|'.$adminDeptName.'|'.$office;
+
+            if (! array_key_exists($acronymKey, $officeAcronymCache)) {
+                $officeAcronymCache[$acronymKey] = $this->resolveDashboardOfficeAcronym(
+                    $rawEmpAcronym,
+                    $adminDeptName,
+                    $office
+                );
+            }
+
+            $acronym = $officeAcronymCache[$acronymKey];
+            $displayLabel = $acronym !== '' ? $acronym : $office;
+            $existingLabel = $officeLabelsByKey[$office] ?? null;
+
+            if ($existingLabel === null || ($existingLabel === $office && $acronym !== '')) {
+                $officeLabelsByKey[$office] = $displayLabel;
+            }
         }
 
         if ($leaveTypeMonthlyTrend !== []) {
             ksort($leaveTypeMonthlyTrend, SORT_NATURAL | SORT_FLAG_CASE);
         }
 
+        foreach ($leaveTypeMonthlyTrendByOffice as &$officeTrendMap) {
+            ksort($officeTrendMap, SORT_NATURAL | SORT_FLAG_CASE);
+        }
+        unset($officeTrendMap);
+
+        $officeOptions = [];
+        foreach ($officeLabelsByKey as $officeValue => $displayLabel) {
+            $officeOptions[] = [
+                'label' => $displayLabel,
+                'value' => $officeValue,
+            ];
+        }
+
+        usort($officeOptions, static fn (array $left, array $right): int => strcasecmp($left['label'], $right['label']));
+
         return [
             'trend_year' => $trendYear,
             'monthly_leave_trend' => $monthlyTrend,
             'leave_type_monthly_trend' => $leaveTypeMonthlyTrend,
+            'leave_type_monthly_trend_by_office' => $leaveTypeMonthlyTrendByOffice,
+            'office_options' => $officeOptions,
         ];
     }
 
-    private function resolveDashboardTrendDate(LeaveApplication $application): ?CarbonImmutable
+    /**
+     * @param  array<string, object>  $employeeDirectoryByControlNo
+     * @param  array<string, ?object>  $missingEmployeeCache
+     */
+    private function resolveCachedEmployee(
+        mixed $controlNo,
+        array $employeeDirectoryByControlNo,
+        array &$missingEmployeeCache
+    ): ?object {
+        $rawControlNo = trim((string) ($controlNo ?? ''));
+        if ($rawControlNo === '') {
+            return null;
+        }
+
+        $normalizedControlNo = $this->normalizeControlNo($rawControlNo);
+        if ($normalizedControlNo !== '' && array_key_exists($normalizedControlNo, $employeeDirectoryByControlNo)) {
+            return $employeeDirectoryByControlNo[$normalizedControlNo];
+        }
+
+        if (! array_key_exists($rawControlNo, $missingEmployeeCache)) {
+            $missingEmployeeCache[$rawControlNo] = HrisEmployee::findByControlNo($rawControlNo);
+        }
+
+        return $missingEmployeeCache[$rawControlNo];
+    }
+
+    private function fastIsoDate(mixed $value): ?string
     {
-        $candidates = [
-            $application->getAttribute('date_filed'),
-            $application->getAttribute('created_at'),
-            $application->getAttribute('start_date'),
-        ];
-
-        foreach ($candidates as $candidate) {
-            if ($candidate === null || $candidate === '') {
-                continue;
-            }
-
-            try {
-                if ($candidate instanceof \DateTimeInterface) {
-                    return CarbonImmutable::instance($candidate)->startOfDay();
-                }
-
-                return CarbonImmutable::parse((string) $candidate)->startOfDay();
-            } catch (\Throwable) {
-                continue;
-            }
+        if ($value === null || $value === '') {
+            return null;
         }
 
-        return null;
+        if ($value instanceof \DateTimeInterface) {
+            return $value->format('Y-m-d');
+        }
+
+        $raw = trim((string) $value);
+        if ($raw === '') {
+            return null;
+        }
+
+        if (preg_match('/^\d{4}-\d{2}-\d{2}/', $raw) === 1) {
+            return substr($raw, 0, 10);
+        }
+
+        try {
+            return CarbonImmutable::parse($raw)->toDateString();
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
-    private function resolveDashboardTrendLeaveTypeName(LeaveApplication $application): string
+    private function resolveDashboardOfficeAcronym(string $employeeAcronymRaw, string $adminDeptName, string $office): string
     {
-        $name = trim((string) ($application->leaveType?->name ?? ''));
-
-        return $name !== '' ? $name : 'Unknown';
-    }
-
-    private function formatApplication(
-        LeaveApplication $app,
-        array $employeeDirectoryByControlNo = [],
-        array $employeeStatusByControlNo = [],
-        array $leaveBalanceDirectory = []
-    ): array {
-        $statusMap = [
-            LeaveApplication::STATUS_PENDING_ADMIN => 'Pending Admin',
-            LeaveApplication::STATUS_PENDING_HR => 'Pending HR',
-            LeaveApplication::STATUS_APPROVED => 'Approved',
-            LeaveApplication::STATUS_REJECTED => 'Rejected',
-            LeaveApplication::STATUS_RECALLED => 'Recalled',
-            LeaveApplication::STATUS_CANCELLED => 'Cancelled',
-        ];
-
-        // Determine applicant name & office
-        $resolvedEmployee = $this->resolveApplicationEmployee($app, $employeeDirectoryByControlNo);
-        $employeeName = trim((string) ($app->employee_name ?? ''));
-        if ($employeeName === '') {
-            $employeeName = $resolvedEmployee
-                ? trim(($resolvedEmployee->firstname ?? '').' '.($resolvedEmployee->surname ?? ''))
-                : null;
+        if ($employeeAcronymRaw !== '') {
+            $normalized = HrisOffice::normalizeAcronym($employeeAcronymRaw, $office) ?? $employeeAcronymRaw;
+            if ($normalized !== '') {
+                return $normalized;
+            }
         }
-        $employmentStatus = $employeeStatusByControlNo[$this->normalizeControlNo($app->employee_control_no)] ?? ($resolvedEmployee?->status ?? null);
-        $applicantName = $employeeName ?: ($app->applicantAdmin ? $app->applicantAdmin->full_name : 'Unknown');
-        $office = $resolvedEmployee?->office ?? ($app->applicantAdmin?->department?->name ?? '');
-        $officeAcronym = $this->resolveApplicationOfficeAcronym($app, $resolvedEmployee, $office);
-        $durationDays = (float) $app->total_days;
-        $pendingUpdateMeta = $this->resolvePendingUpdateMeta($app);
-        $latestUpdateMeta = $this->resolveLatestUpdateMeta($app);
-        $isForcedLeave = LeaveType::isForcedLeaveType($app->leaveType, (int) $app->leave_type_id);
-        $selectedDatePayStatus = $isForcedLeave
-            ? null
-            : (is_array($app->selected_date_pay_status) ? $app->selected_date_pay_status : null);
-        $selectedDateCoverage = is_array($app->selected_date_coverage) ? $app->selected_date_coverage : null;
-        $normalizedPayMode = strtoupper(trim((string) ($app->pay_mode ?? LeaveApplication::PAY_MODE_WITH_PAY)));
-        if (! in_array($normalizedPayMode, [LeaveApplication::PAY_MODE_WITH_PAY, LeaveApplication::PAY_MODE_WITHOUT_PAY], true)) {
-            $normalizedPayMode = LeaveApplication::PAY_MODE_WITH_PAY;
-        }
-        if ($isForcedLeave) {
-            $normalizedPayMode = LeaveApplication::PAY_MODE_WITH_PAY;
-        }
-        if ($isForcedLeave) {
-            $deductibleDays = round(max($durationDays, 0.0), 3);
-        } else {
-            $deductibleDays = $app->deductible_days !== null
-                ? round((float) $app->deductible_days, 3)
-                : ($normalizedPayMode === LeaveApplication::PAY_MODE_WITHOUT_PAY ? 0.0 : $durationDays);
-        }
-        $withoutPayDays = $isForcedLeave
-            ? 0.0
-            : ($app->without_pay_days !== null
-                ? round(max((float) $app->without_pay_days, 0.0), 3)
-                : round(max($durationDays - $deductibleDays, 0.0), 3));
 
-        return [
-            'id' => $app->id,
-            'employee_control_no' => $app->employee_control_no,
-            'employeeName' => $applicantName,
-            'office' => $office,
-            'office_acronym' => $officeAcronym,
-            'officeAcronym' => $officeAcronym,
-            'employment_status' => $employmentStatus,
-            'employmentStatus' => $employmentStatus,
-            'employee_status' => $employmentStatus,
-            'employeeStatus' => $employmentStatus,
-            'appointment_status' => $employmentStatus,
-            'appointmentStatus' => $employmentStatus,
-            'leaveType' => $app->leaveType?->name ?? 'Unknown',
-            'startDate' => $app->start_date ? \Carbon\Carbon::parse($app->start_date)->toDateString() : null,
-            'endDate' => $app->end_date ? \Carbon\Carbon::parse($app->end_date)->toDateString() : null,
-            'days' => $durationDays,
-            'duration_value' => $durationDays,
-            'duration_unit' => 'day',
-            'duration_label' => $durationDays == (int) $durationDays
-                ? ((int) $durationDays).' '.((int) $durationDays === 1 ? 'day' : 'days')
-                : $durationDays.' days',
-            'reason' => $app->reason,
-            'details_of_leave' => $app->details_of_leave,
-            'detailsOfLeave' => $app->details_of_leave,
-            'status' => $statusMap[$app->status] ?? $app->status,
-            'rawStatus' => $app->status,
-            'remarks' => $app->remarks,
-            'pending_update' => $pendingUpdateMeta['payload'],
-            'pending_update_reason' => $pendingUpdateMeta['reason'],
-            'pending_update_previous_status' => $pendingUpdateMeta['previous_status'],
-            'pending_update_requested_by' => $pendingUpdateMeta['requested_by'],
-            'pending_update_requested_at' => $pendingUpdateMeta['requested_at']?->toIso8601String(),
-            'has_pending_update_request' => ($pendingUpdateMeta['payload'] ?? null) !== null,
-            'latest_update_request_status' => $latestUpdateMeta['status'],
-            'latest_update_request_payload' => $latestUpdateMeta['payload'],
-            'latest_update_request_reason' => $latestUpdateMeta['reason'],
-            'latest_update_request_previous_status' => $latestUpdateMeta['previous_status'],
-            'latest_update_requested_by' => $latestUpdateMeta['requested_by'],
-            'latest_update_requested_at' => $latestUpdateMeta['requested_at']?->toIso8601String(),
-            'latest_update_reviewed_at' => $latestUpdateMeta['reviewed_at']?->toIso8601String(),
-            'latest_update_review_remarks' => $latestUpdateMeta['review_remarks'],
-            'dateFiled' => $app->created_at ? $app->created_at->toDateString() : '',
-            'selected_dates' => $app->resolvedSelectedDates(),
-            'selected_date_pay_status' => $selectedDatePayStatus,
-            'selected_date_coverage' => $selectedDateCoverage,
-            'selected_date_half_day_portion' => is_array($app->selected_date_half_day_portion) ? $app->selected_date_half_day_portion : null,
-            'selectedDateHalfDayPortion' => is_array($app->selected_date_half_day_portion) ? $app->selected_date_half_day_portion : null,
-            'recallEffectiveDate' => $app->recall_effective_date?->toDateString(),
-            'recall_effective_date' => $app->recall_effective_date?->toDateString(),
-            'recallSelectedDates' => is_array($app->recall_selected_dates) ? array_values($app->recall_selected_dates) : null,
-            'recall_selected_dates' => is_array($app->recall_selected_dates) ? array_values($app->recall_selected_dates) : null,
-            'pay_mode' => $normalizedPayMode,
-            'pay_status' => $normalizedPayMode === LeaveApplication::PAY_MODE_WITHOUT_PAY ? 'Without Pay' : 'With Pay',
-            'without_pay' => $normalizedPayMode === LeaveApplication::PAY_MODE_WITHOUT_PAY,
-            'with_pay' => $normalizedPayMode !== LeaveApplication::PAY_MODE_WITHOUT_PAY,
-            'deductible_days' => $deductibleDays,
-            'without_pay_days' => $withoutPayDays,
-            'is_monetization' => (bool) $app->is_monetization,
-            'equivalent_amount' => $app->equivalent_amount ? (float) $app->equivalent_amount : null,
-            'leaveBalance' => $this->getBalanceForApp($app, $leaveBalanceDirectory),
-        ];
+        if ($adminDeptName !== '') {
+            $byDept = HrisOffice::acronymForName($adminDeptName);
+            if ($byDept !== null && $byDept !== '') {
+                return $byDept;
+            }
+        }
+
+        return HrisOffice::acronymForName($office) ?? '';
     }
 
     private function buildEmployeeDirectory(array $controlNos): array
@@ -875,248 +969,6 @@ class HRDashboardController extends Controller
         }
 
         return preg_match('/^\d+$/', $normalized) ? $normalized : '';
-    }
-
-    private function getPendingApprovedUpdateRequestRecord(LeaveApplication $app): ?LeaveApplicationUpdateRequest
-    {
-        if (! $app->id) {
-            return null;
-        }
-
-        if ($app->relationLoaded('updateRequests')) {
-            $record = $app->updateRequests
-                ->filter(fn ($item) => $item instanceof LeaveApplicationUpdateRequest)
-                ->sortByDesc(fn (LeaveApplicationUpdateRequest $item) => (int) $item->id)
-                ->first(function (LeaveApplicationUpdateRequest $item): bool {
-                    return strtoupper(trim((string) $item->status)) === LeaveApplicationUpdateRequest::STATUS_PENDING
-                        && ! $item->isHrApplicationEditRequest();
-                });
-
-            return $record instanceof LeaveApplicationUpdateRequest ? $record : null;
-        }
-
-        $record = LeaveApplicationUpdateRequest::query()
-            ->where('leave_application_id', (int) $app->id)
-            ->where('status', LeaveApplicationUpdateRequest::STATUS_PENDING)
-            ->latest('id')
-            ->get()
-            ->first(fn (LeaveApplicationUpdateRequest $item): bool => ! $item->isHrApplicationEditRequest());
-
-        return $record instanceof LeaveApplicationUpdateRequest ? $record : null;
-    }
-
-    private function resolvePendingUpdateMeta(LeaveApplication $app): array
-    {
-        $pendingRequest = $this->getPendingApprovedUpdateRequestRecord($app);
-        if ($pendingRequest instanceof LeaveApplicationUpdateRequest) {
-            return [
-                'payload' => is_array($pendingRequest->requested_payload) ? $pendingRequest->requested_payload : null,
-                'reason' => $this->trimNullableString($pendingRequest->requested_reason),
-                'previous_status' => strtoupper(trim((string) ($pendingRequest->previous_status ?? ''))),
-                'requested_by' => $this->trimNullableString($pendingRequest->requested_by_control_no),
-                'requested_at' => $pendingRequest->requested_at,
-            ];
-        }
-
-        return [
-            'payload' => null,
-            'reason' => null,
-            'previous_status' => null,
-            'requested_by' => null,
-            'requested_at' => null,
-        ];
-    }
-
-    private function getLatestApprovedUpdateRequestRecord(LeaveApplication $app): ?LeaveApplicationUpdateRequest
-    {
-        if (! $app->id) {
-            return null;
-        }
-
-        if ($app->relationLoaded('updateRequests')) {
-            $record = $app->updateRequests
-                ->filter(fn ($item) => $item instanceof LeaveApplicationUpdateRequest)
-                ->sortByDesc(fn (LeaveApplicationUpdateRequest $item) => (int) $item->id)
-                ->first(function (LeaveApplicationUpdateRequest $item): bool {
-                    return strtoupper(trim((string) ($item->previous_status ?? ''))) === LeaveApplication::STATUS_APPROVED
-                        && ! $item->isHrApplicationEditRequest();
-                });
-
-            return $record instanceof LeaveApplicationUpdateRequest ? $record : null;
-        }
-
-        $record = LeaveApplicationUpdateRequest::query()
-            ->where('leave_application_id', (int) $app->id)
-            ->latest('id')
-            ->get()
-            ->first(fn (LeaveApplicationUpdateRequest $item): bool => ! $item->isHrApplicationEditRequest());
-
-        if (! $record) {
-            return null;
-        }
-
-        $previousStatus = strtoupper(trim((string) ($record->previous_status ?? '')));
-
-        return $previousStatus === LeaveApplication::STATUS_APPROVED ? $record : null;
-    }
-
-    private function resolveLatestUpdateMeta(LeaveApplication $app): array
-    {
-        $latestRequest = $this->getLatestApprovedUpdateRequestRecord($app);
-        if ($latestRequest instanceof LeaveApplicationUpdateRequest) {
-            return [
-                'status' => strtoupper(trim((string) ($latestRequest->status ?? ''))),
-                'payload' => is_array($latestRequest->requested_payload) ? $latestRequest->requested_payload : null,
-                'reason' => $this->trimNullableString($latestRequest->requested_reason),
-                'previous_status' => strtoupper(trim((string) ($latestRequest->previous_status ?? ''))),
-                'requested_by' => $this->trimNullableString($latestRequest->requested_by_control_no),
-                'requested_at' => $latestRequest->requested_at,
-                'reviewed_at' => $latestRequest->reviewed_at,
-                'review_remarks' => $this->trimNullableString($latestRequest->review_remarks),
-            ];
-        }
-
-        return [
-            'status' => null,
-            'payload' => null,
-            'reason' => null,
-            'previous_status' => null,
-            'requested_by' => null,
-            'requested_at' => null,
-            'reviewed_at' => null,
-            'review_remarks' => null,
-        ];
-    }
-
-    private function trimNullableString(mixed $value): ?string
-    {
-        if ($value === null) {
-            return null;
-        }
-
-        $trimmed = trim((string) $value);
-
-        return $trimmed === '' ? null : $trimmed;
-    }
-
-    private function buildLeaveBalanceDirectory(iterable $applications): array
-    {
-        $leaveTypeIds = [];
-        $candidateControlNos = [];
-
-        foreach ($applications as $application) {
-            if (! $application instanceof LeaveApplication) {
-                continue;
-            }
-
-            $leaveTypeId = (int) ($application->leave_type_id ?? 0);
-            if ($leaveTypeId <= 0) {
-                continue;
-            }
-
-            $controlNoCandidates = $this->resolveApplicationBalanceControlCandidates($application);
-            if ($controlNoCandidates === []) {
-                continue;
-            }
-
-            $leaveTypeIds[$leaveTypeId] = true;
-
-            foreach ($controlNoCandidates as $controlNoCandidate) {
-                $candidateControlNos[$controlNoCandidate] = true;
-            }
-        }
-
-        if ($leaveTypeIds === [] || $candidateControlNos === []) {
-            return [];
-        }
-
-        $directory = [];
-
-        foreach (
-            LeaveBalance::query()
-                ->whereIn('leave_type_id', array_keys($leaveTypeIds))
-                ->tap(fn ($query) => $this->whereInEmployeeControlNos($query, array_keys($candidateControlNos)))
-                ->get(['leave_type_id', 'employee_control_no', 'balance']) as $balance
-        ) {
-            $leaveTypeId = (int) ($balance->leave_type_id ?? 0);
-            $rawControlNo = trim((string) ($balance->employee_control_no ?? ''));
-
-            if ($leaveTypeId <= 0 || $rawControlNo === '') {
-                continue;
-            }
-
-            $resolvedBalance = (float) ($balance->balance ?? 0);
-            $directory[$leaveTypeId][$rawControlNo] = $resolvedBalance;
-
-            $normalizedControlNo = $this->normalizeControlNo($rawControlNo);
-            if ($normalizedControlNo !== '') {
-                $directory[$leaveTypeId][$normalizedControlNo] = $resolvedBalance;
-            }
-        }
-
-        return $directory;
-    }
-
-    private function getBalanceForApp(LeaveApplication $app, array $leaveBalanceDirectory = []): ?float
-    {
-        $leaveTypeId = (int) ($app->leave_type_id ?? 0);
-        if ($leaveTypeId <= 0) {
-            return null;
-        }
-
-        foreach ($this->resolveApplicationBalanceControlCandidates($app) as $controlNoCandidate) {
-            if (array_key_exists($controlNoCandidate, $leaveBalanceDirectory[$leaveTypeId] ?? [])) {
-                return (float) $leaveBalanceDirectory[$leaveTypeId][$controlNoCandidate];
-            }
-        }
-
-        return null;
-    }
-
-    private function resolveApplicationBalanceControlCandidates(LeaveApplication $app): array
-    {
-        $employeeControlNo = trim((string) ($app->employee_control_no ?? ''));
-        if ($employeeControlNo !== '') {
-            return $this->controlNoCandidates($employeeControlNo);
-        }
-
-        $adminControlNo = trim((string) ($app->applicantAdmin?->employee_control_no ?? ''));
-        if ($adminControlNo !== '') {
-            return $this->controlNoCandidates($adminControlNo);
-        }
-
-        if (! $app->applicant_admin_id) {
-            return [];
-        }
-
-        $fallbackAdminControlNo = trim((string) (
-            DepartmentAdmin::query()->whereKey((int) $app->applicant_admin_id)->value('employee_control_no') ?? ''
-        ));
-
-        return $fallbackAdminControlNo !== ''
-            ? $this->controlNoCandidates($fallbackAdminControlNo)
-            : [];
-    }
-
-    private function resolveAdminEmployeeControlNo(int $adminId): ?string
-    {
-        if ($adminId <= 0) {
-            return null;
-        }
-
-        $admin = DepartmentAdmin::query()->find($adminId);
-        if (! $admin) {
-            return null;
-        }
-
-        $rawControlNo = trim((string) $admin->employee_control_no);
-        if ($rawControlNo === '') {
-            return null;
-        }
-
-        $employee = HrisEmployee::findByControlNo($rawControlNo);
-
-        return trim((string) ($employee?->control_no ?? $rawControlNo));
     }
 
     private function resolveApplicationEmployee(LeaveApplication $application, array $employeeDirectoryByControlNo = []): ?object

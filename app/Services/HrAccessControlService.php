@@ -23,6 +23,16 @@ class HrAccessControlService
 
     public const MODULE_EMPLOYEE_MANAGEMENT = 'employee_management';
 
+    public const MODULE_BIOMETRIC_DEVICES = 'biometric_devices';
+
+    public const MODULE_BIOMETRIC_LOGS = 'biometric_logs';
+
+    public const MODULE_ATTENDANCE_LOGS = 'attendance_logs';
+
+    public const MODULE_DAILY_TIME_RECORDS = 'daily_time_records';
+
+    public const MODULE_DTR_DELETE_REQUESTS = 'dtr_delete_requests';
+
     public const MODULE_USER_MANAGEMENT = 'user_management';
 
     public const MODULE_REPORTS_MONITORING = 'reports_monitoring';
@@ -89,6 +99,31 @@ class HrAccessControlService
                 'key' => self::MODULE_EMPLOYEE_MANAGEMENT,
                 'label' => 'Employee Management',
                 'path' => '/hr/employees',
+            ],
+            [
+                'key' => self::MODULE_BIOMETRIC_DEVICES,
+                'label' => 'Biometric Devices',
+                'path' => '/hr/biometric-devices',
+            ],
+            [
+                'key' => self::MODULE_BIOMETRIC_LOGS,
+                'label' => 'Biometric Logs',
+                'path' => '/hr/biometric-logs',
+            ],
+            [
+                'key' => self::MODULE_ATTENDANCE_LOGS,
+                'label' => 'Attendance Logs',
+                'path' => '/hr/attendance-logs',
+            ],
+            [
+                'key' => self::MODULE_DAILY_TIME_RECORDS,
+                'label' => 'Daily Time Records',
+                'path' => '/hr/dtr',
+            ],
+            [
+                'key' => self::MODULE_DTR_DELETE_REQUESTS,
+                'label' => 'DTR Delete Requests',
+                'path' => '/hr/dtr-delete-requests',
             ],
             [
                 'key' => self::PERMISSION_LEDGER_RESTORE_EDIT,
