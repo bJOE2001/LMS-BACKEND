@@ -530,7 +530,7 @@ class DtrAccomplishmentTest extends TestCase
 
         HRModulePermission::query()->create([
             'hr_account_id' => $this->hrAccount->id,
-            'module_key' => 'employee_management',
+            'module_key' => 'daily_time_records',
         ]);
 
         $hrisRows = [

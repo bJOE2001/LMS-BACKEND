@@ -450,6 +450,156 @@ class DtrDeleteRequestTest extends TestCase
         ])->assertStatus(422);
     }
 
+    public function test_hr_can_restore_approved_dtr_delete_request_from_snapshot(): void
+    {
+        AttendanceRawLog::query()->create([
+            'device_serial_number' => 'DEV-01',
+            'biometric_pin' => '022936',
+            'employee_control_no' => '022936',
+            'punch_time' => '2026-11-28 08:05:00',
+            'punch_state' => 0,
+            'verify_type' => 15,
+            'sync_source' => 'ADMS',
+        ]);
+
+        DailyTimeRecord::query()->create([
+            'employee_control_no' => '022936',
+            'department_id' => $this->department->id,
+            'record_date' => '2026-11-28',
+            'day_of_week' => 'Saturday',
+            'am_arrival' => '08:05:00',
+            'am_departure' => '12:00:00',
+            'pm_arrival' => null,
+            'pm_departure' => null,
+            'late_minutes' => 5,
+            'undertime_minutes' => 0,
+            'rendered_hours' => 3.92,
+            'status' => DailyTimeRecord::STATUS_PRESENT,
+            'is_adjusted' => true,
+            'adjusted_slots' => ['am_departure' => 'Official Time'],
+        ]);
+
+        Sanctum::actingAs($this->deptAdmin);
+        $submitRes = $this->postJson('/api/attendance/dtr/delete-requests', [
+            'employee_control_no' => '022936',
+            'date' => '2026-11-28',
+            'period' => 'am',
+            'slots' => ['am_arrival', 'am_departure'],
+            'reason' => 'Mistakenly recorded morning entries',
+        ])->assertCreated();
+
+        $requestId = $submitRes->json('delete_request.id');
+
+        Sanctum::actingAs($this->hrAccount);
+
+        // Cannot restore while still pending
+        $this->postJson("/api/attendance/dtr/delete-requests/{$requestId}/restore")
+            ->assertStatus(422);
+
+        $this->postJson("/api/attendance/dtr/delete-requests/{$requestId}/approve", [
+            'hr_remarks' => 'Approved for testing',
+        ])->assertOk();
+
+        $clearedDtr = DailyTimeRecord::query()
+            ->where('employee_control_no', '022936')
+            ->where('record_date', '2026-11-28')
+            ->firstOrFail();
+        $this->assertNull($clearedDtr->am_arrival);
+        $this->assertNull($clearedDtr->am_departure);
+        $this->assertSame(DailyTimeRecord::STATUS_ABSENT, $clearedDtr->status);
+
+        // Restore from snapshot
+        $this->postJson("/api/attendance/dtr/delete-requests/{$requestId}/restore", [
+            'hr_remarks' => 'Restored after verification',
+        ])->assertOk()
+            ->assertJsonPath('delete_request.status', DtrDeleteRequest::STATUS_RESTORED)
+            ->assertJsonPath('delete_request.hr_remarks', 'Restored after verification');
+
+        $restoredDtr = $clearedDtr->fresh();
+        $this->assertSame('08:05:00', $restoredDtr->am_arrival);
+        $this->assertSame('12:00:00', $restoredDtr->am_departure);
+        $this->assertTrue((bool) $restoredDtr->is_adjusted);
+        $this->assertSame(['am_departure' => 'Official Time'], $restoredDtr->adjusted_slots);
+        $this->assertSame(DailyTimeRecord::STATUS_PRESENT, $restoredDtr->status);
+
+        // Filter by status=restored returns the restored request
+        $this->getJson('/api/attendance/dtr/delete-requests?status=restored')
+            ->assertOk()
+            ->assertJsonPath('requests.0.id', $requestId)
+            ->assertJsonPath('requests.0.status', DtrDeleteRequest::STATUS_RESTORED);
+
+        // Cannot restore twice
+        $this->postJson("/api/attendance/dtr/delete-requests/{$requestId}/restore")
+            ->assertStatus(422);
+    }
+
+    public function test_hr_restore_is_blocked_if_cleared_slot_was_already_overridden(): void
+    {
+        AttendanceRawLog::query()->create([
+            'device_serial_number' => 'DEV-01',
+            'biometric_pin' => '022936',
+            'employee_control_no' => '022936',
+            'punch_time' => '2026-11-29 08:05:00',
+            'punch_state' => 0,
+            'verify_type' => 15,
+            'sync_source' => 'ADMS',
+        ]);
+
+        DailyTimeRecord::query()->create([
+            'employee_control_no' => '022936',
+            'department_id' => $this->department->id,
+            'record_date' => '2026-11-29',
+            'day_of_week' => 'Sunday',
+            'am_arrival' => '08:05:00',
+            'am_departure' => null,
+            'pm_arrival' => null,
+            'pm_departure' => null,
+            'status' => DailyTimeRecord::STATUS_PRESENT,
+            'is_adjusted' => false,
+            'adjusted_slots' => null,
+        ]);
+
+        Sanctum::actingAs($this->deptAdmin);
+        $submitRes = $this->postJson('/api/attendance/dtr/delete-requests', [
+            'employee_control_no' => '022936',
+            'date' => '2026-11-29',
+            'period' => 'single',
+            'slots' => ['am_arrival'],
+            'reason' => 'Wrong tap',
+        ])->assertCreated();
+
+        $requestId = $submitRes->json('delete_request.id');
+
+        Sanctum::actingAs($this->hrAccount);
+        $this->postJson("/api/attendance/dtr/delete-requests/{$requestId}/approve")
+            ->assertOk();
+
+        // Dept Admin overrides the cleared slot with O.B.
+        Sanctum::actingAs($this->deptAdmin);
+        $this->postJson('/api/attendance/dtr/override', [
+            'employee_control_no' => '022936',
+            'date' => '2026-11-29',
+            'am_arrival' => null,
+            'am_departure' => null,
+            'pm_arrival' => null,
+            'pm_departure' => null,
+            'adjusted_slots' => ['am_arrival' => 'O.B.'],
+        ])->assertOk();
+
+        // HR restore must be blocked (422) and preserve the O.B. override
+        Sanctum::actingAs($this->hrAccount);
+        $this->postJson("/api/attendance/dtr/delete-requests/{$requestId}/restore")
+            ->assertStatus(422)
+            ->assertJsonPath('occupied_slots.0', 'am_arrival');
+
+        $dtr = DailyTimeRecord::query()
+            ->where('employee_control_no', '022936')
+            ->where('record_date', '2026-11-29')
+            ->firstOrFail();
+        $this->assertNull($dtr->am_arrival);
+        $this->assertSame(['am_arrival' => 'O.B.'], $dtr->adjusted_slots);
+    }
+
     private function createSchemas(): void
     {
         Schema::connection('hr')->create('yOffice', function (Blueprint $table): void {
@@ -741,7 +891,11 @@ class DtrDeleteRequestTest extends TestCase
 
         HRModulePermission::query()->create([
             'hr_account_id' => $this->hrAccount->id,
-            'module_key' => 'employee_management',
+            'module_key' => 'dtr_delete_requests',
+        ]);
+        HRModulePermission::query()->create([
+            'hr_account_id' => $this->hrAccount->id,
+            'module_key' => 'daily_time_records',
         ]);
 
         $hrisRows = [

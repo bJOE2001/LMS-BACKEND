@@ -21,6 +21,8 @@ class DtrDeleteRequest extends Model
 
     public const STATUS_CANCELLED = 'cancelled';
 
+    public const STATUS_RESTORED = 'restored';
+
     protected $fillable = [
         'daily_time_record_id',
         'employee_control_no',

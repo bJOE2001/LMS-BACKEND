@@ -14,6 +14,7 @@ use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Throwable;
 
 /**
@@ -381,6 +382,14 @@ class DtrCalculationService
             ->flip()
             ->all();
 
+        $rangeDates = [];
+        $cursor = $start;
+        while ($cursor->isBefore($end) || $cursor->isSameDay($end)) {
+            $rangeDates[] = $cursor->format('Y-m-d');
+            $cursor = $cursor->addDay();
+        }
+        $leavesByVariant = $this->preloadApprovedLeavesByVariant($variants, $rangeDates, $startDateStr, $endDateStr);
+
         $records = collect();
         $curr = $start;
         $today = CarbonImmutable::today();
@@ -393,8 +402,10 @@ class DtrCalculationService
             $isStalePending = $existing !== null
                 && $existing->status === DailyTimeRecord::STATUS_PENDING
                 && ! $isDateFuture;
+            $leaveInfo = $this->matchApprovedLeaveFromMap($dateStr, $variants, $leavesByVariant);
+            $isLeaveSyncStale = $this->isDtrLeaveSyncStale($existing, $leaveInfo);
 
-            if ($existing && ! $hasUnprocessed && ! $forceRecalculate && ! $isStalePending) {
+            if ($existing && ! $hasUnprocessed && ! $forceRecalculate && ! $isStalePending && ! $isLeaveSyncStale) {
                 $records->push($existing);
             } else {
                 $records->push(
@@ -889,8 +900,13 @@ class DtrCalculationService
     private function leaveCoversDate(LeaveApplication $leave, string $dateStr): bool
     {
         $selectedDates = $leave->selected_dates;
-        if (is_array($selectedDates) && in_array($dateStr, $selectedDates, true)) {
-            return true;
+        if (is_array($selectedDates) && $selectedDates !== []) {
+            $normalizedSelectedDates = array_values(array_filter(array_map(
+                static fn (mixed $date): string => substr(trim((string) $date), 0, 10),
+                $selectedDates
+            )));
+
+            return in_array($dateStr, $normalizedSelectedDates, true);
         }
 
         $startRaw = $leave->start_date;
@@ -907,6 +923,139 @@ class DtrCalculationService
             : substr(trim((string) $endRaw), 0, 10);
 
         return $startDateStr !== '' && $endDateStr !== '' && $startDateStr <= $dateStr && $endDateStr >= $dateStr;
+    }
+
+    /**
+     * Extract all normalized Y-m-d dates covered by a leave application.
+     *
+     * @return array<int, string>
+     */
+    public function extractDatesFromLeaveApplication(?LeaveApplication $leave): array
+    {
+        if (! $leave) {
+            return [];
+        }
+
+        $selectedDates = $leave->selected_dates;
+        if (is_array($selectedDates) && $selectedDates !== []) {
+            return array_values(array_unique(array_filter(array_map(
+                static fn (mixed $date): string => substr(trim((string) $date), 0, 10),
+                $selectedDates
+            ), static fn (string $date): bool => preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) === 1)));
+        }
+
+        $startRaw = $leave->start_date;
+        $endRaw = $leave->end_date;
+        if ($startRaw === null || $endRaw === null) {
+            return [];
+        }
+
+        try {
+            $start = CarbonImmutable::parse($startRaw)->startOfDay();
+            $end = CarbonImmutable::parse($endRaw)->startOfDay();
+        } catch (Throwable) {
+            return [];
+        }
+
+        if ($start->isAfter($end)) {
+            [$start, $end] = [$end, $start];
+        }
+
+        $dates = [];
+        $cursor = $start;
+        $maxDays = 366;
+        while (($cursor->isBefore($end) || $cursor->isSameDay($end)) && count($dates) < $maxDays) {
+            $dates[] = $cursor->format('Y-m-d');
+            $cursor = $cursor->addDay();
+        }
+
+        return $dates;
+    }
+
+    /**
+     * Recalculate DTR rows for a specific employee and date list after a leave workflow change.
+     *
+     * @param  array<int, string>  $dates
+     */
+    public function syncDatesForEmployee(string $controlNo, array $dates): void
+    {
+        $normalizedControlNo = trim($controlNo);
+        $normalizedDates = array_values(array_unique(array_filter(array_map(
+            static fn (mixed $date): string => substr(trim((string) $date), 0, 10),
+            $dates
+        ), static fn (string $date): bool => preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) === 1)));
+
+        if ($normalizedControlNo === '' || $normalizedDates === []) {
+            return;
+        }
+
+        try {
+            if (! Schema::connection('bio')->hasTable('tblDailyTimeRecords')) {
+                return;
+            }
+
+            $this->calculateBatchForDates([
+                $normalizedControlNo => $normalizedDates,
+            ]);
+        } catch (Throwable $e) {
+            Log::warning('DtrCalculationService: Error syncing leave dates to DTR', [
+                'control_no' => $normalizedControlNo,
+                'dates_count' => count($normalizedDates),
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Check whether a cached DTR row is out of sync with approved leave records.
+     *
+     * @param  array{is_on_leave: bool, portion: string, leave_type_code: string, leave_application_id: int}|null  $leaveInfo
+     */
+    private function isDtrLeaveSyncStale(?DailyTimeRecord $existing, ?array $leaveInfo): bool
+    {
+        if ($existing === null) {
+            return false;
+        }
+
+        if ($existing->status === DailyTimeRecord::STATUS_HOLIDAY) {
+            return false;
+        }
+
+        if ($existing->is_adjusted && $existing->adjustment_reason !== 'MANUAL_OVERRIDE') {
+            return false;
+        }
+
+        if ($leaveInfo !== null && $leaveInfo['is_on_leave']) {
+            $expectedStatus = match ($leaveInfo['portion']) {
+                'morning' => DailyTimeRecord::STATUS_ON_LEAVE_AM,
+                'afternoon' => DailyTimeRecord::STATUS_ON_LEAVE_PM,
+                default => DailyTimeRecord::STATUS_ON_LEAVE,
+            };
+
+            if ($existing->is_adjusted && $existing->adjustment_reason === 'MANUAL_OVERRIDE') {
+                $adjustedSlots = is_array($existing->adjusted_slots) ? $existing->adjusted_slots : null;
+                $hasPunchesOrSlotRemarks = $existing->am_arrival !== null
+                    || $existing->am_departure !== null
+                    || $existing->pm_arrival !== null
+                    || $existing->pm_departure !== null
+                    || $this->hasNonTimeAdjustedSlot($adjustedSlots);
+
+                if ($leaveInfo['portion'] === 'whole' && $hasPunchesOrSlotRemarks) {
+                    return false;
+                }
+            }
+
+            return (int) ($existing->leave_application_id ?? 0) !== (int) $leaveInfo['leave_application_id']
+                || $existing->status !== $expectedStatus
+                || (string) ($existing->leave_type_code ?? '') !== (string) $leaveInfo['leave_type_code'];
+        }
+
+        return $existing->leave_application_id !== null
+            || in_array($existing->status, [
+                DailyTimeRecord::STATUS_ON_LEAVE,
+                DailyTimeRecord::STATUS_ON_LEAVE_AM,
+                DailyTimeRecord::STATUS_ON_LEAVE_PM,
+            ], true);
     }
 
     /**
@@ -1444,7 +1593,7 @@ class DtrCalculationService
     {
         try {
             $lookupList = array_values(array_unique(array_filter([$controlNo, ...$variants])));
-            $leave = LeaveApplication::query()
+            $leaves = LeaveApplication::query()
                 ->whereIn('employee_control_no', $lookupList)
                 ->where('status', 'APPROVED')
                 ->where(function ($q) use ($dateStr): void {
@@ -1454,13 +1603,15 @@ class DtrCalculationService
                     })->orWhereJsonContains('selected_dates', $dateStr);
                 })
                 ->with('leaveType:id,name')
-                ->first();
+                ->get();
 
-            if (! $leave) {
-                return null;
+            foreach ($leaves as $leave) {
+                if ($this->leaveCoversDate($leave, $dateStr)) {
+                    return $this->resolveLeaveInfoFromModel($leave, $dateStr);
+                }
             }
 
-            return $this->resolveLeaveInfoFromModel($leave, $dateStr);
+            return null;
         } catch (Throwable $e) {
             Log::warning('DtrCalculationService: Error checking approved leave', [
                 'control_no' => $controlNo,
@@ -1536,6 +1687,18 @@ class DtrCalculationService
                     || $slotted['pm_arrival'] !== null
                     || $slotted['pm_departure'] !== null
                     || $this->hasNonTimeAdjustedSlot($adjustedSlots);
+
+                if ($leaveInfo !== null && $leaveInfo['is_on_leave']) {
+                    if ($leaveInfo['portion'] === 'morning') {
+                        return DailyTimeRecord::STATUS_ON_LEAVE_AM;
+                    }
+                    if ($leaveInfo['portion'] === 'afternoon') {
+                        return DailyTimeRecord::STATUS_ON_LEAVE_PM;
+                    }
+                    if (! $hasPunches) {
+                        return DailyTimeRecord::STATUS_ON_LEAVE;
+                    }
+                }
 
                 return $hasPunches ? DailyTimeRecord::STATUS_PRESENT : DailyTimeRecord::STATUS_ABSENT;
             }

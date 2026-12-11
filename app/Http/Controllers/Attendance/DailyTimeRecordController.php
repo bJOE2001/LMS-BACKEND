@@ -1105,37 +1105,31 @@ class DailyTimeRecordController extends Controller
                 $amLabel = trim((string) ($slotMap['am_arrival'] ?? $slotMap['am_departure'] ?? ''));
                 $pmLabel = trim((string) ($slotMap['pm_arrival'] ?? $slotMap['pm_departure'] ?? ''));
                 if ($amLabel !== '' && $pmLabel !== '') {
-                    $dtr->status = strcasecmp($amLabel, $pmLabel) === 0 ? $amLabel : "{$amLabel} / {$pmLabel}";
+                    $combinedRemark = strcasecmp($amLabel, $pmLabel) === 0 ? $amLabel : "{$amLabel} / {$pmLabel}";
                 } else {
-                    $dtr->status = $amLabel !== '' ? $amLabel : ($pmLabel !== '' ? $pmLabel : DailyTimeRecord::STATUS_OFFICIAL_BUSINESS);
+                    $combinedRemark = $amLabel !== '' ? $amLabel : $pmLabel;
                 }
-                $dtr->adjustment_remarks = $dtr->status;
-                $dtr->rendered_hours = 8.00;
+                $dtr->adjustment_remarks = $combinedRemark !== '' ? $combinedRemark : 'Slot Override';
+                $dtr->status = $this->resolveStatusForRemark($combinedRemark);
+                $dtr->rendered_hours = in_array($dtr->status, [DailyTimeRecord::STATUS_ABSENT, DailyTimeRecord::STATUS_REST_DAY], true) ? 0.00 : 8.00;
             } elseif ($hasAnyPunches) {
                 $dtr->status = DailyTimeRecord::STATUS_PRESENT;
                 $dtr->adjustment_remarks = $remarkInput !== '' ? $remarkInput : 'Slot Override';
                 $dtr->rendered_hours = min(8.00, (float) ($rendered > 0 ? $rendered : 8.00));
             } else {
                 $dtr->status = DailyTimeRecord::STATUS_ABSENT;
+                if ($remarkInput !== '') {
+                    $dtr->adjustment_remarks = strtoupper($remarkInput);
+                }
                 $dtr->rendered_hours = 0.00;
             }
         } elseif ($remarkInput !== '') {
             $upperRemark = strtoupper($remarkInput);
             $dtr->adjustment_remarks = $upperRemark;
-            if (in_array($upperRemark, ['O.B.', 'OFFICIAL BUSINESS'], true)) {
-                $dtr->status = DailyTimeRecord::STATUS_OFFICIAL_BUSINESS;
-            } elseif (in_array($upperRemark, ['O.F.', 'ON FIELD'], true)) {
-                $dtr->status = 'O.F.';
-            } elseif (in_array($upperRemark, ['RESTDAY', 'REST DAY'], true)) {
-                $dtr->status = DailyTimeRecord::STATUS_REST_DAY;
-            } elseif ($upperRemark === 'HOLIDAY') {
-                $dtr->status = DailyTimeRecord::STATUS_HOLIDAY;
-            } elseif ($upperRemark === 'ABSENT') {
-                $dtr->status = DailyTimeRecord::STATUS_ABSENT;
-            } else {
-                $dtr->status = $upperRemark;
-            }
-            $dtr->rendered_hours = $hasAnyPunches ? min(8.00, ($rendered > 0 ? (float) $rendered : 8.00)) : ($upperRemark === 'ABSENT' ? 0.00 : 8.00);
+            $dtr->status = $this->resolveStatusForRemark($upperRemark);
+            $dtr->rendered_hours = $hasAnyPunches
+                ? min(8.00, ($rendered > 0 ? (float) $rendered : 8.00))
+                : (in_array($dtr->status, [DailyTimeRecord::STATUS_ABSENT, DailyTimeRecord::STATUS_REST_DAY], true) ? 0.00 : 8.00);
         } elseif ($hasAnyPunches) {
             $dtr->status = DailyTimeRecord::STATUS_PRESENT;
             $dtr->rendered_hours = min(8.00, (float) ($rendered > 0 ? $rendered : 8.00));
@@ -1250,6 +1244,22 @@ class DailyTimeRecordController extends Controller
         ]);
     }
 
+    private function resolveStatusForRemark(string $remark): string
+    {
+        $upper = strtoupper(trim($remark));
+        if (in_array($upper, ['RESTDAY', 'REST DAY', 'REST_DAY'], true)) {
+            return DailyTimeRecord::STATUS_REST_DAY;
+        }
+        if ($upper === 'HOLIDAY') {
+            return DailyTimeRecord::STATUS_HOLIDAY;
+        }
+        if ($upper === 'ABSENT') {
+            return DailyTimeRecord::STATUS_ABSENT;
+        }
+
+        return DailyTimeRecord::STATUS_PRESENT;
+    }
+
     private function normalizeTimeInput(?string $time): ?string
     {
         $trimmed = trim((string) ($time ?? ''));
@@ -1324,7 +1334,7 @@ class DailyTimeRecordController extends Controller
         }
 
         if ($account instanceof HRAccount) {
-            if (! app(HrAccessControlService::class)->hasModuleAccess($account, HrAccessControlService::MODULE_EMPLOYEE_MANAGEMENT)) {
+            if (! app(HrAccessControlService::class)->hasModuleAccess($account, HrAccessControlService::MODULE_DAILY_TIME_RECORDS)) {
                 return response()->json([
                     'message' => 'You do not have access to this module.',
                 ], 403);

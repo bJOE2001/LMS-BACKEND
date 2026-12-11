@@ -143,16 +143,17 @@ Route::middleware(['auth:sanctum', 'password.changed'])->group(function () {
         Route::post('/dtr/delete-requests/{id}/cancel', [\App\Http\Controllers\Attendance\DtrDeleteRequestController::class, 'cancel']);
         Route::post('/dtr/delete-requests/{id}/approve', [\App\Http\Controllers\Attendance\DtrDeleteRequestController::class, 'approve']);
         Route::post('/dtr/delete-requests/{id}/reject', [\App\Http\Controllers\Attendance\DtrDeleteRequestController::class, 'reject']);
+        Route::post('/dtr/delete-requests/{id}/restore', [\App\Http\Controllers\Attendance\DtrDeleteRequestController::class, 'restore']);
         Route::post('/dtr/accomplishment', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'saveAccomplishment']);
         Route::post('/dtr/recalculate', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'recalculate']);
         Route::get('/devices', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'listDevices']);
-        Route::post('/devices', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'storeDevice'])->middleware('hr');
-        Route::post('/devices/{id}/update', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'updateDevice'])->middleware('hr');
-        Route::post('/devices/{id}/authorize', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'authorizeDevice'])->middleware('hr');
-        Route::post('/devices/{id}/toggle', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'toggleDeviceStatus'])->middleware('hr');
-        Route::post('/devices/{id}/delete', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'deleteDevice'])->middleware('hr');
-        Route::post('/devices/{id}/test-connection', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'testConnection'])->middleware('hr');
-        Route::post('/devices/{id}/sync-lan', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'syncLanDevice'])->middleware('hr');
+        Route::post('/devices', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'storeDevice'])->middleware(['hr', 'hr.module:biometric_devices']);
+        Route::post('/devices/{id}/update', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'updateDevice'])->middleware(['hr', 'hr.module:biometric_devices']);
+        Route::post('/devices/{id}/authorize', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'authorizeDevice'])->middleware(['hr', 'hr.module:biometric_devices']);
+        Route::post('/devices/{id}/toggle', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'toggleDeviceStatus'])->middleware(['hr', 'hr.module:biometric_devices']);
+        Route::post('/devices/{id}/delete', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'deleteDevice'])->middleware(['hr', 'hr.module:biometric_devices']);
+        Route::post('/devices/{id}/test-connection', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'testConnection'])->middleware(['hr', 'hr.module:biometric_devices']);
+        Route::post('/devices/{id}/sync-lan', [\App\Http\Controllers\Attendance\BiometricDeviceController::class, 'syncLanDevice'])->middleware(['hr', 'hr.module:biometric_devices']);
         Route::post('/import-usb', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'importUsb']);
 
         // Biometric Registration & Device Syncing
@@ -205,6 +206,13 @@ Route::middleware(['auth:sanctum', 'password.changed'])->group(function () {
 
         // Application Print Logs
         Route::get('/application-print-logs', [LeaveApplicationPrintLogController::class, 'adminIndex']);
+
+        // DTR Transmittal & Charge References (BIO_DB.tblDtrTransmittal)
+        Route::post('/dtr-transmittal/generate', [\App\Http\Controllers\Attendance\DtrTransmittalController::class, 'generate']);
+        Route::get('/dtr-transmittal/references', [\App\Http\Controllers\Attendance\DtrTransmittalController::class, 'references']);
+        Route::post('/dtr-transmittal/references', [\App\Http\Controllers\Attendance\DtrTransmittalController::class, 'storeReference']);
+        Route::post('/dtr-transmittal/references/{id}/update', [\App\Http\Controllers\Attendance\DtrTransmittalController::class, 'updateReference']);
+        Route::post('/dtr-transmittal/references/{id}/delete', [\App\Http\Controllers\Attendance\DtrTransmittalController::class, 'deleteReference']);
     });
 
     Route::middleware('hr')->prefix('hr')->group(function () {
@@ -231,11 +239,11 @@ Route::middleware(['auth:sanctum', 'password.changed'])->group(function () {
             // Accrual History Management
             Route::get('/leave-accruals', [LeaveBalanceAccrualController::class, 'getByIds']);
             Route::post('/leave-accruals/bulk-update', [LeaveBalanceAccrualController::class, 'bulkUpdate']);
+        });
 
-            // Raw Biometric Attendance Logs
+        // Raw Biometric Attendance Logs
+        Route::middleware('hr.module:attendance_logs')->group(function () {
             Route::get('/attendance-logs', [\App\Http\Controllers\Attendance\AttendanceLogController::class, 'index']);
-            Route::post('/attendance-logs/{id}/void', [\App\Http\Controllers\Attendance\AttendanceLogController::class, 'voidLog'])->whereNumber('id');
-            Route::post('/attendance-logs/{id}/restore', [\App\Http\Controllers\Attendance\AttendanceLogController::class, 'restoreLog'])->whereNumber('id');
         });
 
         Route::middleware('hr.module:dashboard')->group(function () {
@@ -274,7 +282,8 @@ Route::middleware(['auth:sanctum', 'password.changed'])->group(function () {
             Route::post('/register', [\App\Http\Controllers\Attendance\BiometricRegistrationController::class, 'hrRegister']);
             Route::post('/reconcile', [\App\Http\Controllers\Attendance\BiometricRegistrationController::class, 'reconcile']);
             Route::post('/sync-from-logs', [\App\Http\Controllers\Attendance\BiometricRegistrationController::class, 'syncFromLogs']);
-            Route::get('/transfer-logs', [\App\Http\Controllers\Attendance\BiometricRegistrationController::class, 'transferLogs']);
+            Route::get('/transfer-logs', [\App\Http\Controllers\Attendance\BiometricRegistrationController::class, 'transferLogs'])
+                ->middleware('hr.module:biometric_logs');
         });
 
         Route::middleware('hr.module:access_control')->prefix('access-control')->group(function () {

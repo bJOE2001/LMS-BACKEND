@@ -45,12 +45,12 @@ class DtrDeleteRequestController extends Controller
             return response()->json(['message' => 'Unauthorized access.'], 403);
         }
 
-        if ($isHr && ! app(HrAccessControlService::class)->hasModuleAccess($account, HrAccessControlService::MODULE_EMPLOYEE_MANAGEMENT)) {
+        if ($isHr && ! app(HrAccessControlService::class)->hasModuleAccess($account, HrAccessControlService::MODULE_DTR_DELETE_REQUESTS)) {
             return response()->json(['message' => 'You do not have access to this module.'], 403);
         }
 
         $validated = $request->validate([
-            'status' => ['nullable', 'string', Rule::in(['all', 'pending', 'approved', 'rejected', 'cancelled'])],
+            'status' => ['nullable', 'string', Rule::in(['all', 'pending', 'approved', 'restored', 'rejected', 'cancelled'])],
             'department_id' => ['nullable', 'integer'],
             'employee_control_no' => ['nullable', 'string', 'max:50'],
             'search' => ['nullable', 'string', 'max:150'],
@@ -286,7 +286,7 @@ class DtrDeleteRequestController extends Controller
             return response()->json(['message' => 'Only HR accounts can approve DTR delete requests.'], 403);
         }
 
-        if (! app(HrAccessControlService::class)->hasModuleAccess($account, HrAccessControlService::MODULE_EMPLOYEE_MANAGEMENT)) {
+        if (! app(HrAccessControlService::class)->hasModuleAccess($account, HrAccessControlService::MODULE_DTR_DELETE_REQUESTS)) {
             return response()->json(['message' => 'You do not have access to this module.'], 403);
         }
 
@@ -324,6 +324,188 @@ class DtrDeleteRequestController extends Controller
         $dtr->is_adjusted = true;
         $dtr->adjustment_reason = 'MANUAL_OVERRIDE';
 
+        $this->recalculateDtrAfterSlotChange($dtr, $currentAdjusted, $isAssoc, 'DTR deletion approved by HR');
+
+        $dtr->save();
+
+        $hrRemarks = trim((string) ($validated['hr_remarks'] ?? ''));
+        $deleteRequest->status = DtrDeleteRequest::STATUS_APPROVED;
+        $deleteRequest->reviewed_by_hr_id = $account->id;
+        $deleteRequest->reviewed_by_name = trim((string) ($account->full_name ?: $account->name ?: $account->username ?: 'HR Officer'));
+        $deleteRequest->reviewed_at = now();
+        $deleteRequest->hr_remarks = $hrRemarks !== '' ? $hrRemarks : null;
+        $deleteRequest->save();
+
+        return response()->json([
+            'message' => 'DTR delete request approved and selected slot(s) cleared.',
+            'delete_request' => $deleteRequest,
+            'dtr' => $dtr,
+        ]);
+    }
+
+    /**
+     * Restore previously approved soft-deleted DTR slot(s) from the saved snapshot (HR only).
+     */
+    public function restore(Request $request, int $id): JsonResponse
+    {
+        $account = $request->user();
+        if (! ($account instanceof HRAccount)) {
+            return response()->json(['message' => 'Only HR accounts can restore DTR delete requests.'], 403);
+        }
+
+        if (! app(HrAccessControlService::class)->hasModuleAccess($account, HrAccessControlService::MODULE_DTR_DELETE_REQUESTS)) {
+            return response()->json(['message' => 'You do not have access to this module.'], 403);
+        }
+
+        $validated = $request->validate([
+            'hr_remarks' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        $deleteRequest = DtrDeleteRequest::query()->findOrFail($id);
+        if ($deleteRequest->status !== DtrDeleteRequest::STATUS_APPROVED) {
+            return response()->json(['message' => 'Only approved delete requests can be restored.'], 422);
+        }
+
+        $snapshot = is_array($deleteRequest->previous_snapshot) ? $deleteRequest->previous_snapshot : [];
+        if ($snapshot === []) {
+            return response()->json(['message' => 'No saved snapshot is available to restore.'], 422);
+        }
+
+        $dateStr = $deleteRequest->record_date->format('Y-m-d');
+        $dtr = $this->dtrService->calculateForEmployeeDate($deleteRequest->employee_control_no, $dateStr);
+
+        $currentAdjusted = is_array($dtr->adjusted_slots) ? $dtr->adjusted_slots : [];
+        $isAssoc = $currentAdjusted === [] || (array_keys($currentAdjusted) !== range(0, count($currentAdjusted) - 1));
+
+        if (! $isAssoc) {
+            $normalized = [];
+            foreach ($currentAdjusted as $slotName) {
+                $normalized[(string) $slotName] = 'TIME';
+            }
+            $currentAdjusted = $normalized;
+            $isAssoc = true;
+        }
+
+        $occupiedSlots = [];
+        foreach (array_keys($snapshot) as $slotKey) {
+            $slotKey = (string) $slotKey;
+            if (! in_array($slotKey, self::VALID_SLOTS, true)) {
+                continue;
+            }
+
+            $currentTime = trim((string) ($dtr->{$slotKey} ?? ''));
+            $currentRemark = trim((string) ($currentAdjusted[$slotKey] ?? ''));
+            if ($currentTime !== '' || $currentRemark !== '') {
+                $occupiedSlots[] = $slotKey;
+            }
+        }
+
+        if ($occupiedSlots !== []) {
+            return response()->json([
+                'message' => 'Cannot restore because slot(s) already have a newer entry or override. Clear the current entry first.',
+                'occupied_slots' => $occupiedSlots,
+            ], 422);
+        }
+
+        foreach ($snapshot as $slotKey => $entry) {
+            $slotKey = (string) $slotKey;
+            if (! in_array($slotKey, self::VALID_SLOTS, true) || ! is_array($entry)) {
+                continue;
+            }
+
+            $restoredTime = isset($entry['time']) && trim((string) $entry['time']) !== ''
+                ? trim((string) $entry['time'])
+                : null;
+            $restoredRemark = isset($entry['remark']) && trim((string) $entry['remark']) !== ''
+                ? trim((string) $entry['remark'])
+                : null;
+            $source = (string) ($entry['source'] ?? 'biometric');
+
+            $dtr->{$slotKey} = $restoredTime;
+
+            if ($restoredRemark !== null) {
+                $currentAdjusted[$slotKey] = $restoredRemark;
+            } elseif ($source === 'override' && $restoredTime !== null) {
+                $currentAdjusted[$slotKey] = 'TIME';
+            }
+        }
+
+        $hasAdjusted = $currentAdjusted !== [];
+        $dtr->adjusted_slots = $hasAdjusted ? $currentAdjusted : null;
+        $dtr->is_adjusted = $hasAdjusted;
+        $dtr->adjustment_reason = $hasAdjusted ? 'MANUAL_OVERRIDE' : null;
+
+        $this->recalculateDtrAfterSlotChange(
+            $dtr,
+            $currentAdjusted,
+            $isAssoc,
+            $hasAdjusted ? 'DTR deletion restored by HR' : null
+        );
+
+        $dtr->save();
+
+        $hrRemarks = trim((string) ($validated['hr_remarks'] ?? ''));
+        $deleteRequest->status = DtrDeleteRequest::STATUS_RESTORED;
+        $deleteRequest->reviewed_by_hr_id = $account->id;
+        $deleteRequest->reviewed_by_name = trim((string) ($account->full_name ?: $account->name ?: $account->username ?: 'HR Officer'));
+        $deleteRequest->reviewed_at = now();
+        $deleteRequest->hr_remarks = $hrRemarks !== '' ? $hrRemarks : $deleteRequest->hr_remarks;
+        $deleteRequest->save();
+
+        return response()->json([
+            'message' => 'Deleted DTR slot(s) restored.',
+            'delete_request' => $deleteRequest,
+            'dtr' => $dtr,
+        ]);
+    }
+
+    /**
+     * Reject a pending DTR delete request (HR only).
+     */
+    public function reject(Request $request, int $id): JsonResponse
+    {
+        $account = $request->user();
+        if (! ($account instanceof HRAccount)) {
+            return response()->json(['message' => 'Only HR accounts can reject DTR delete requests.'], 403);
+        }
+
+        if (! app(HrAccessControlService::class)->hasModuleAccess($account, HrAccessControlService::MODULE_DTR_DELETE_REQUESTS)) {
+            return response()->json(['message' => 'You do not have access to this module.'], 403);
+        }
+
+        $validated = $request->validate([
+            'hr_remarks' => ['required', 'string', 'min:3', 'max:500'],
+        ]);
+
+        $deleteRequest = DtrDeleteRequest::query()->findOrFail($id);
+        if ($deleteRequest->status !== DtrDeleteRequest::STATUS_PENDING) {
+            return response()->json(['message' => 'Only pending delete requests can be rejected.'], 422);
+        }
+
+        $deleteRequest->status = DtrDeleteRequest::STATUS_REJECTED;
+        $deleteRequest->reviewed_by_hr_id = $account->id;
+        $deleteRequest->reviewed_by_name = trim((string) ($account->full_name ?: $account->name ?: $account->username ?: 'HR Officer'));
+        $deleteRequest->reviewed_at = now();
+        $deleteRequest->hr_remarks = trim((string) $validated['hr_remarks']);
+        $deleteRequest->save();
+
+        return response()->json([
+            'message' => 'DTR delete request rejected.',
+            'delete_request' => $deleteRequest,
+        ]);
+    }
+
+    /**
+     * Recalculate rendered hours, late/undertime minutes, and status after clearing or restoring slots.
+     *
+     * @param  array<int|string, mixed>  $currentAdjusted
+     */
+    private function recalculateDtrAfterSlotChange(
+        DailyTimeRecord $dtr,
+        array $currentAdjusted,
+        bool $isAssoc,
+        ?string $adjustmentRemarks
+    ): void {
         $schedule = $this->dtrService->resolveSchedule($dtr->employee_control_no);
         $rendered = $this->dtrService->calculateRenderedHours(
             $dtr->am_arrival,
@@ -368,64 +550,12 @@ class DtrDeleteRequestController extends Controller
         if ($hasAnyPunchOrSpecial) {
             $dtr->status = DailyTimeRecord::STATUS_PRESENT;
             $dtr->rendered_hours = min(8.00, (float) ($rendered > 0 ? $rendered : 8.00));
-            $dtr->adjustment_remarks = 'DTR deletion approved by HR';
+            $dtr->adjustment_remarks = $adjustmentRemarks;
         } else {
             $dtr->status = DailyTimeRecord::STATUS_ABSENT;
             $dtr->rendered_hours = 0.00;
             $dtr->adjustment_remarks = null;
         }
-
-        $dtr->save();
-
-        $hrRemarks = trim((string) ($validated['hr_remarks'] ?? ''));
-        $deleteRequest->status = DtrDeleteRequest::STATUS_APPROVED;
-        $deleteRequest->reviewed_by_hr_id = $account->id;
-        $deleteRequest->reviewed_by_name = trim((string) ($account->full_name ?: $account->name ?: $account->username ?: 'HR Officer'));
-        $deleteRequest->reviewed_at = now();
-        $deleteRequest->hr_remarks = $hrRemarks !== '' ? $hrRemarks : null;
-        $deleteRequest->save();
-
-        return response()->json([
-            'message' => 'DTR delete request approved and selected slot(s) cleared.',
-            'delete_request' => $deleteRequest,
-            'dtr' => $dtr,
-        ]);
-    }
-
-    /**
-     * Reject a pending DTR delete request (HR only).
-     */
-    public function reject(Request $request, int $id): JsonResponse
-    {
-        $account = $request->user();
-        if (! ($account instanceof HRAccount)) {
-            return response()->json(['message' => 'Only HR accounts can reject DTR delete requests.'], 403);
-        }
-
-        if (! app(HrAccessControlService::class)->hasModuleAccess($account, HrAccessControlService::MODULE_EMPLOYEE_MANAGEMENT)) {
-            return response()->json(['message' => 'You do not have access to this module.'], 403);
-        }
-
-        $validated = $request->validate([
-            'hr_remarks' => ['required', 'string', 'min:3', 'max:500'],
-        ]);
-
-        $deleteRequest = DtrDeleteRequest::query()->findOrFail($id);
-        if ($deleteRequest->status !== DtrDeleteRequest::STATUS_PENDING) {
-            return response()->json(['message' => 'Only pending delete requests can be rejected.'], 422);
-        }
-
-        $deleteRequest->status = DtrDeleteRequest::STATUS_REJECTED;
-        $deleteRequest->reviewed_by_hr_id = $account->id;
-        $deleteRequest->reviewed_by_name = trim((string) ($account->full_name ?: $account->name ?: $account->username ?: 'HR Officer'));
-        $deleteRequest->reviewed_at = now();
-        $deleteRequest->hr_remarks = trim((string) $validated['hr_remarks']);
-        $deleteRequest->save();
-
-        return response()->json([
-            'message' => 'DTR delete request rejected.',
-            'delete_request' => $deleteRequest,
-        ]);
     }
 
     /**

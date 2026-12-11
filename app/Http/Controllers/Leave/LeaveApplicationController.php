@@ -12,6 +12,7 @@ use App\Models\Leave\LeaveApplication;
 use App\Models\Leave\LeaveApplicationUpdateRequest;
 use App\Models\Leave\LeaveBalance;
 use App\Models\Leave\LeaveType;
+use App\Services\Attendance\DtrCalculationService;
 use App\Services\Leave\LeaveApplicationDocumentVerificationService;
 use App\Services\Leave\LeaveCalculationService;
 use App\Services\Leave\LeaveCertificationService;
@@ -79,6 +80,29 @@ class LeaveApplicationController extends Controller
     private function smsGatewayService(): SmsGatewayService
     {
         return app(SmsGatewayService::class);
+    }
+
+    private function dtrCalculationService(): DtrCalculationService
+    {
+        return app(DtrCalculationService::class);
+    }
+
+    private function syncDtrForLeaveTransition(?LeaveApplication $beforeApp, int $applicationId): void
+    {
+        if ($applicationId <= 0) {
+            return;
+        }
+
+        $dtrService = $this->dtrCalculationService();
+        $afterApp = LeaveApplication::query()->find($applicationId);
+        $controlNo = trim((string) ($afterApp?->employee_control_no ?? $beforeApp?->employee_control_no ?? ''));
+
+        $dates = array_values(array_unique(array_merge(
+            $dtrService->extractDatesFromLeaveApplication($beforeApp),
+            $dtrService->extractDatesFromLeaveApplication($afterApp)
+        )));
+
+        $dtrService->syncDatesForEmployee($controlNo, $dates);
     }
 
     // ─── Employee: List own applications ──────────────────────────────
@@ -590,7 +614,9 @@ class LeaveApplicationController extends Controller
 
     public function hrSaveApplicationEdit(Request $request, int $id): JsonResponse
     {
-        return $this->leaveWorkflowService()->handleHrSaveApplicationEdit(
+        $beforeApp = LeaveApplication::query()->find($id);
+
+        $response = $this->leaveWorkflowService()->handleHrSaveApplicationEdit(
             $request,
             $id,
             fn (string $controlNo): array => $this->controlNoCandidates($controlNo),
@@ -602,11 +628,22 @@ class LeaveApplicationController extends Controller
             },
             fn (int $adminId): ?string => $this->findAdminEmployeeControlNo($adminId)
         );
+
+        if ($response->isSuccessful()) {
+            $this->syncDtrForLeaveTransition($beforeApp, $id);
+        }
+
+        return $response;
     }
 
     public function hrApproveApplicationEditRequest(Request $request, int $id): JsonResponse
     {
-        return $this->leaveWorkflowService()->handleHrApproveApplicationEditRequest(
+        $applicationId = (int) LeaveApplicationUpdateRequest::query()
+            ->whereKey($id)
+            ->value('leave_application_id');
+        $beforeApp = $applicationId > 0 ? LeaveApplication::query()->find($applicationId) : null;
+
+        $response = $this->leaveWorkflowService()->handleHrApproveApplicationEditRequest(
             $request,
             $id,
             fn (string $controlNo): array => $this->controlNoCandidates($controlNo),
@@ -615,6 +652,12 @@ class LeaveApplicationController extends Controller
             fn (LeaveApplicationUpdateRequest $editRequest): array => $this->formatHrApplicationEditRequest($editRequest),
             fn (LeaveApplication $application): array => $this->formatApplication($application)
         );
+
+        if ($response->isSuccessful() && $applicationId > 0) {
+            $this->syncDtrForLeaveTransition($beforeApp, $applicationId);
+        }
+
+        return $response;
     }
 
     public function hrRejectApplicationEditRequest(Request $request, int $id): JsonResponse
@@ -795,7 +838,9 @@ class LeaveApplicationController extends Controller
      */
     public function hrApprove(Request $request, int $id): JsonResponse
     {
-        return $this->leaveWorkflowService()->handleHrApprove(
+        $beforeApp = LeaveApplication::query()->find($id);
+
+        $response = $this->leaveWorkflowService()->handleHrApprove(
             $request,
             $id,
             fn (LeaveApplication $a) => $this->resolveApplicationEmployee($a),
@@ -806,6 +851,12 @@ class LeaveApplicationController extends Controller
             fn (LeaveApplication $a) => $this->smsGatewayService()->sendLeaveApprovedMessage($a),
             fn (LeaveApplication $a) => $this->formatApplication($a)
         );
+
+        if ($response->isSuccessful()) {
+            $this->syncDtrForLeaveTransition($beforeApp, $id);
+        }
+
+        return $response;
     }
 
     /**
@@ -826,11 +877,19 @@ class LeaveApplicationController extends Controller
      */
     public function hrRecall(Request $request, int $id): JsonResponse
     {
-        return $this->leaveWorkflowService()->handleHrRecall(
+        $beforeApp = LeaveApplication::query()->find($id);
+
+        $response = $this->leaveWorkflowService()->handleHrRecall(
             $request,
             $id,
             fn (LeaveApplication $freshApp) => $this->formatApplication($freshApp)
         );
+
+        if ($response->isSuccessful()) {
+            $this->syncDtrForLeaveTransition($beforeApp, $id);
+        }
+
+        return $response;
     }
 
     // ─── Admin: List department employees for apply-leave form ────────
