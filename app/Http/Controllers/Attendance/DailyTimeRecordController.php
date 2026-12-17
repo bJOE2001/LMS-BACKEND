@@ -8,6 +8,7 @@ use App\Models\Attendance\BiometricDevice;
 use App\Models\Attendance\BiometricEnrollment;
 use App\Models\Attendance\DailyTimeRecord;
 use App\Models\Attendance\DtrDeleteRequest;
+use App\Models\Attendance\DtrPrintLog;
 use App\Models\Department;
 use App\Models\DepartmentAdmin;
 use App\Models\DepartmentHead;
@@ -394,7 +395,7 @@ class DailyTimeRecordController extends Controller
      */
     public function bulkDtr(Request $request): JsonResponse
     {
-        if ($denied = $this->authorizeDtrReadAccess($request)) {
+        if ($denied = $this->authorizeDtrWriteAccess($request)) {
             return $denied;
         }
 
@@ -835,6 +836,28 @@ class DailyTimeRecordController extends Controller
             return response()->json(['message' => 'DTR record not found.'], 404);
         }
 
+        foreach ([
+            'am_arrival' => 'AM In',
+            'am_departure' => 'AM Out',
+            'pm_arrival' => 'PM In',
+            'pm_departure' => 'PM Out',
+        ] as $slotKey => $slotLabel) {
+            if (! $dtr->isSlotPrintedLocked($slotKey) || ! array_key_exists($slotKey, $validated)) {
+                continue;
+            }
+
+            $existingTime = $this->normalizeTimeInput($dtr->{$slotKey});
+            $incomingTime = $this->normalizeTimeInput($validated[$slotKey]);
+            $sameTime = ($existingTime === null && $incomingTime === null)
+                || ($existingTime !== null && $incomingTime !== null && substr($existingTime, 0, 5) === substr($incomingTime, 0, 5));
+
+            if (! $sameTime) {
+                return response()->json([
+                    'message' => "Overridden entry for {$slotLabel} is locked because this DTR has already been printed. Please submit a DTR Delete Request instead.",
+                ], 422);
+            }
+        }
+
         $account = $request->user();
         $adminId = $account?->id ?? null;
 
@@ -996,6 +1019,42 @@ class DailyTimeRecordController extends Controller
             $incomingTimes[$slotKey] = $existingNormalized;
         }
 
+        foreach ($protectedSlotLabels as $slotKey => $slotLabel) {
+            if (! $dtr->isSlotPrintedLocked($slotKey)) {
+                continue;
+            }
+
+            $existingTime = $this->normalizeTimeInput($dtr->{$slotKey});
+            $incomingTime = $incomingTimes[$slotKey];
+            $timeMatches = ($existingTime === null && $incomingTime === null)
+                || ($existingTime !== null && $incomingTime !== null && substr($existingTime, 0, 5) === substr($incomingTime, 0, 5));
+
+            $existingSlotVal = $this->readSlotAdjustedRemark($dtr, $slotKey);
+            $incomingSlotVal = '';
+            if (is_array($rawAdjustedSlots)) {
+                $isAssocPayload = $rawAdjustedSlots !== [] && array_keys($rawAdjustedSlots) !== range(0, count($rawAdjustedSlots) - 1);
+                if ($isAssocPayload) {
+                    $incomingSlotVal = trim((string) ($rawAdjustedSlots[$slotKey] ?? ''));
+                } else {
+                    $incomingSlotVal = in_array($slotKey, $rawAdjustedSlots, true) ? 'TIME' : '';
+                }
+            }
+
+            if ($existingSlotVal === '' || strtoupper($existingSlotVal) === 'TIME') {
+                $remarkMatches = $incomingSlotVal === '' || strtoupper($incomingSlotVal) === 'TIME';
+            } else {
+                $remarkMatches = strcasecmp($existingSlotVal, $incomingSlotVal) === 0;
+            }
+
+            if (! $timeMatches || ! $remarkMatches) {
+                return response()->json([
+                    'message' => "Overridden entry for {$slotLabel} is locked because this DTR has already been printed. Please submit a DTR Delete Request instead.",
+                ], 422);
+            }
+
+            $incomingTimes[$slotKey] = $existingTime;
+        }
+
         $amArrival = $incomingTimes['am_arrival'];
         $amDeparture = $incomingTimes['am_departure'];
         $pmArrival = $incomingTimes['pm_arrival'];
@@ -1020,15 +1079,28 @@ class DailyTimeRecordController extends Controller
         $dtr->ot_arrival = $otArrival;
         $dtr->ot_departure = $otDeparture;
 
+        $lockedSlotMetadata = [];
+        foreach ($dtr->getNormalizedPrintedLockedSlots() as $lockedSlotKey) {
+            $lockedRemark = $this->readSlotAdjustedRemark($dtr, $lockedSlotKey);
+            if ($lockedRemark !== '') {
+                $lockedSlotMetadata[$lockedSlotKey] = $lockedRemark;
+            }
+        }
+
         if (is_array($rawAdjustedSlots)) {
             $isAssoc = array_keys($rawAdjustedSlots) !== range(0, count($rawAdjustedSlots) - 1);
             if ($isAssoc) {
                 $filtered = array_filter($rawAdjustedSlots, fn ($v) => $v !== null && $v !== '');
+                foreach ($lockedSlotMetadata as $lockedSlotKey => $lockedRemark) {
+                    if (! array_key_exists($lockedSlotKey, $filtered)) {
+                        $filtered[$lockedSlotKey] = $lockedRemark;
+                    }
+                }
                 $dtr->adjusted_slots = ! empty($filtered) ? $filtered : null;
             } else {
                 $submittedSlots = array_values(array_filter($rawAdjustedSlots));
                 $currentAdjusted = is_array($dtr->adjusted_slots) ? array_values($dtr->adjusted_slots) : [];
-                $mergedSlots = array_values(array_unique(array_merge($currentAdjusted, $submittedSlots)));
+                $mergedSlots = array_values(array_unique(array_merge($currentAdjusted, $submittedSlots, array_keys($lockedSlotMetadata))));
                 $dtr->adjusted_slots = ! empty($mergedSlots) ? $mergedSlots : null;
             }
         } else {
@@ -1047,7 +1119,7 @@ class DailyTimeRecordController extends Controller
                 }
             }
             $currentAdjusted = is_array($dtr->adjusted_slots) ? array_values($dtr->adjusted_slots) : [];
-            $mergedSlots = array_values(array_unique(array_merge($currentAdjusted, $detectedSlots)));
+            $mergedSlots = array_values(array_unique(array_merge($currentAdjusted, $detectedSlots, array_keys($lockedSlotMetadata))));
             $dtr->adjusted_slots = ! empty($mergedSlots) ? $mergedSlots : null;
         }
 
@@ -1157,6 +1229,114 @@ class DailyTimeRecordController extends Controller
         return response()->json([
             'message' => 'Attendance time overridden successfully.',
             'dtr' => $dtr,
+        ]);
+    }
+
+    /**
+     * Record CSC Form 48 DTR print events and lock existing manual overrides in the printed range.
+     */
+    public function logPrint(Request $request): JsonResponse
+    {
+        if ($denied = $this->authorizeDtrWriteAccess($request)) {
+            return $denied;
+        }
+
+        $validated = $request->validate([
+            'control_nos' => ['required', 'array', 'min:1'],
+            'control_nos.*' => ['required', 'string'],
+            'start_date' => ['required', 'date_format:Y-m-d'],
+            'end_date' => ['required', 'date_format:Y-m-d', 'after_or_equal:start_date'],
+            'print_mode' => ['nullable', 'string', Rule::in([DtrPrintLog::MODE_SINGLE, DtrPrintLog::MODE_BATCH])],
+        ]);
+
+        $uniqueControlNos = array_values(array_unique(array_filter(array_map(
+            static fn (string $value): string => trim($value),
+            $validated['control_nos']
+        ), static fn (string $value): bool => $value !== '')));
+
+        if ($uniqueControlNos === []) {
+            return response()->json(['message' => 'At least one employee control number is required.'], 422);
+        }
+
+        $startDate = $validated['start_date'];
+        $endDate = $validated['end_date'];
+        $printMode = $validated['print_mode']
+            ?? (count($uniqueControlNos) > 1 ? DtrPrintLog::MODE_BATCH : DtrPrintLog::MODE_SINGLE);
+
+        $account = $request->user();
+        $printedAt = now();
+        $printedByName = trim((string) ($account?->full_name ?: $account?->name ?: $account?->username ?: 'Department Admin'));
+        $adminDepartmentId = $account instanceof DepartmentAdmin && $account->department_id
+            ? (int) $account->department_id
+            : null;
+
+        $logsCount = 0;
+        $totalLockedSlots = 0;
+
+        foreach ($uniqueControlNos as $controlNo) {
+            $employee = HrisEmployee::findByControlNo($controlNo, true)
+                ?? HrisEmployee::findByControlNo($controlNo, false);
+            $canonicalControlNo = (string) ($employee?->control_no ?? $controlNo);
+
+            $unpadded = ltrim($canonicalControlNo, '0');
+            $variants = array_values(array_unique(array_filter([
+                $controlNo,
+                $canonicalControlNo,
+                $unpadded,
+                $unpadded !== '' ? str_pad($unpadded, 6, '0', STR_PAD_LEFT) : '',
+            ], static fn (string $value): bool => $value !== '')));
+
+            $records = DailyTimeRecord::query()
+                ->whereIn('employee_control_no', $variants)
+                ->whereBetween('record_date', [$startDate, $endDate])
+                ->get();
+
+            $employeeLockedCount = 0;
+            $resolvedDepartmentId = $adminDepartmentId;
+
+            foreach ($records as $dtr) {
+                if ($resolvedDepartmentId === null && $dtr->department_id) {
+                    $resolvedDepartmentId = (int) $dtr->department_id;
+                }
+
+                $overriddenSlots = [];
+                foreach (DailyTimeRecord::REGULAR_SLOTS as $slotKey) {
+                    if ($dtr->hasAdjustedOverrideInSlot($slotKey)) {
+                        $overriddenSlots[] = $slotKey;
+                    }
+                }
+
+                $existingLocked = $dtr->getNormalizedPrintedLockedSlots();
+                $mergedLocked = array_values(array_unique(array_merge($existingLocked, $overriddenSlots)));
+                $newlyLockedCount = count($overriddenSlots);
+                $employeeLockedCount += $newlyLockedCount;
+
+                $dtr->printed_locked_slots = $mergedLocked !== [] ? $mergedLocked : null;
+                $dtr->last_printed_at = $printedAt;
+                $dtr->save();
+            }
+
+            DtrPrintLog::query()->create([
+                'employee_control_no' => $canonicalControlNo,
+                'department_id' => $resolvedDepartmentId,
+                'start_date' => $startDate,
+                'end_date' => $endDate,
+                'print_mode' => $printMode,
+                'locked_slot_count' => $employeeLockedCount,
+                'printed_by_admin_id' => $account?->id ? (int) $account->id : null,
+                'printed_by_name' => $printedByName,
+                'printed_at' => $printedAt,
+            ]);
+
+            $logsCount++;
+            $totalLockedSlots += $employeeLockedCount;
+        }
+
+        return response()->json([
+            'message' => 'DTR print recorded and overridden entries locked.',
+            'printed_at' => $printedAt->toIso8601String(),
+            'logs_count' => $logsCount,
+            'locked_slot_count' => $totalLockedSlots,
         ]);
     }
 
@@ -1498,6 +1678,24 @@ class DailyTimeRecordController extends Controller
         }
 
         return ! in_array($slotKey, $adjusted, true);
+    }
+
+    /**
+     * Read the normalized remark/marker currently stored in adjusted_slots for a single slot.
+     */
+    private function readSlotAdjustedRemark(DailyTimeRecord $dtr, string $slotKey): string
+    {
+        $adjusted = $dtr->adjusted_slots;
+        if (! is_array($adjusted) || $adjusted === []) {
+            return '';
+        }
+
+        $isAssoc = array_keys($adjusted) !== range(0, count($adjusted) - 1);
+        if ($isAssoc) {
+            return trim((string) ($adjusted[$slotKey] ?? ''));
+        }
+
+        return in_array($slotKey, $adjusted, true) ? 'TIME' : '';
     }
 
     /**

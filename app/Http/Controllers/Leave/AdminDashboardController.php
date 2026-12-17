@@ -2,12 +2,11 @@
 
 namespace App\Http\Controllers\Leave;
 
-use App\Traits\FiltersEmployeeControlNos;
 use App\Http\Controllers\Controller;
-use App\Models\Leave\COCApplication;
 use App\Models\DepartmentAdmin;
 use App\Models\HRAccount;
 use App\Models\HrisEmployee;
+use App\Models\Leave\COCApplication;
 use App\Models\Leave\LeaveApplication;
 use App\Models\Leave\LeaveApplicationLog;
 use App\Models\Leave\LeaveApplicationUpdateRequest;
@@ -15,6 +14,7 @@ use App\Models\Leave\LeaveBalance;
 use App\Models\Leave\LeaveType;
 use App\Models\Notification;
 use App\Services\WorkScheduleService;
+use App\Traits\FiltersEmployeeControlNos;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -2334,7 +2334,6 @@ class AdminDashboardController extends Controller
             'duration_label' => self::formatDays($durationDays),
             'reason' => $app->reason,
             'details_of_leave' => $app->details_of_leave,
-            'detailsOfLeave' => $app->details_of_leave,
             'status' => $statusMap[$app->status] ?? $app->status,
             'rawStatus' => $app->status,
             'dateFiled' => $app->created_at ? $app->created_at->toDateString() : '',
@@ -2410,8 +2409,7 @@ class AdminDashboardController extends Controller
             'disapprovedAt' => $disapprovedAt?->toIso8601String(),
             'cancelledAt' => $cancelledAt?->toIso8601String(),
             'leaveBalance' => $this->getBalanceForApp($app, $leaveBalanceDirectory),
-            'leaveBalances' => $currentLeaveBalances,
-            'employee_leave_balances' => $currentLeaveBalances,
+            'leave_balances' => $currentLeaveBalances,
             'certificationLeaveCredits' => $this->getCertificationLeaveCredits($app, $leaveBalanceDirectory),
             'status_history' => $statusHistory,
         ];

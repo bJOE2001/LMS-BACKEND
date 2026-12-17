@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Leave;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\HrLeaveApplicationIndexRequest;
 use App\Http\Requests\HrVerifyLeaveApplicationDocumentRequest;
+use App\Http\Resources\Leave\LeaveApplicationResource;
 use App\Models\DepartmentAdmin;
 use App\Models\HRAccount;
 use App\Models\HrisEmployee;
@@ -121,7 +122,9 @@ class LeaveApplicationController extends Controller
             ->get();
 
         return response()->json([
-            'applications' => $applications->map(fn ($app) => $this->formatApplication($app)),
+            'applications' => LeaveApplicationResource::collection(
+                $applications->map(fn ($app) => $this->formatApplication($app))
+            )->resolve(),
         ]);
     }
 
@@ -399,7 +402,7 @@ class LeaveApplicationController extends Controller
         $leaveApplication->load(['leaveType', 'logs']);
 
         return response()->json([
-            'application' => $this->formatApplication($leaveApplication),
+            'application' => LeaveApplicationResource::make($this->formatApplication($leaveApplication))->resolve(),
         ]);
     }
 
@@ -538,7 +541,7 @@ class LeaveApplicationController extends Controller
         return $this->leaveWorkflowService()->handleHrCancelledApplications(
             $request,
             fn ($apps) => $this->buildWorkflowActorDirectory($apps),
-            fn (LeaveApplication $app, array $actorDirectory) => $this->formatApplication($app, $actorDirectory)
+            fn (LeaveApplication $app, ?array $actorDirectory = null, bool $forIndex = false, ?array $employeeDirectory = null): array => $this->formatApplication($app, $actorDirectory, $forIndex, $employeeDirectory)
         );
     }
 
@@ -568,7 +571,7 @@ class LeaveApplicationController extends Controller
             $hr,
             $request->validated(),
             fn (string $controlNo): ?object => $this->findEmployeeByControlNo($controlNo),
-            fn (LeaveApplication $app): array => $this->formatApplication($app)
+            fn (LeaveApplication $app, ?array $actorDirectory = null, bool $forIndex = false, ?array $employeeDirectory = null): array => $this->formatApplication($app, $actorDirectory, $forIndex, $employeeDirectory)
         );
     }
 

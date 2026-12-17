@@ -3,13 +3,13 @@
 namespace App\Http\Controllers\Leave;
 
 use App\Http\Controllers\Controller;
-use App\Models\Attendance\AttendanceRawLog;
-use App\Models\Attendance\DailyTimeRecord;
+use App\Http\Resources\HrDashboardResource;
 use App\Models\HRAccount;
 use App\Models\HrisEmployee;
 use App\Models\HrisOffice;
 use App\Models\Leave\COCApplication;
 use App\Models\Leave\LeaveApplication;
+use App\Services\DailyManpowerSnapshotService;
 use App\Traits\FiltersEmployeeControlNos;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -27,7 +27,7 @@ class HRDashboardController extends Controller
     /**
      * Dashboard data: leave-focused charts plus summary counts for leave + COC applications.
      */
-    public function index(Request $request): JsonResponse
+    public function index(Request $request, DailyManpowerSnapshotService $manpowerService): JsonResponse
     {
         $hr = $request->user();
         if (! $hr instanceof HRAccount) {
@@ -103,32 +103,33 @@ class HRDashboardController extends Controller
                 ->all()
         );
         $employeeStatusByControlNo = $this->buildEmployeeStatusDirectory($employeeDirectoryByControlNo);
-        $activeEmployeeCount = HrisEmployee::countCached(true);
-        $manpowerToday = $this->buildDailyManpowerSnapshot($activeEmployeeCount, $cancelledLogAppIdLookup);
-        $analytics = $this->buildDashboardTrendAnalytics($trendApplications, $employeeDirectoryByControlNo, $trendYear);
+        $rawOffice = trim((string) $request->query('office', ''));
+        $selectedOffice = ($rawOffice !== '' && strtoupper($rawOffice) !== 'ALL') ? $rawOffice : null;
 
-        return response()->json([
-            'total_count' => $totalApplications,
-            'pending_count' => $pendingHR,
-            'approved_count' => $totalApproved,
-            'rejected_count' => $totalRejected,
-            'recalled_count' => $totalRecalled,
-            'kpi_breakdown' => [
-                'total' => $this->buildEmploymentStatusBreakdown(
+        $activeEmployeeCount = HrisEmployee::countCached(true);
+        $manpowerToday = $manpowerService->buildForDate($activeEmployeeCount, $cancelledLogAppIdLookup);
+        $trends = $this->buildDashboardTrendAnalytics($trendApplications, $employeeDirectoryByControlNo, $trendYear, $selectedOffice);
+
+        return (new HrDashboardResource([
+            'filters' => [
+                'from' => $fromIso,
+                'to' => $toIso,
+                'office' => $selectedOffice,
+            ],
+            'summary' => [
+                'total' => $totalApplications,
+                'pending' => $pendingHR,
+                'approved' => $totalApproved,
+                'rejected' => $totalRejected,
+                'recalled' => $totalRecalled,
+                'by_employment_status' => $this->buildEmploymentStatusBreakdown(
                     $kpiLeaveApps->concat($cocApplications),
                     $employeeStatusByControlNo
                 ),
             ],
-            'analytics' => $analytics,
-            'on_leave_today' => $manpowerToday['on_leave_count'],
-            'manpower_today' => $manpowerToday,
-            'active_employees' => $activeEmployeeCount,
-            'filters' => [
-                'from' => $fromIso,
-                'to' => $toIso,
-            ],
-            'applications' => [],
-        ]);
+            'manpower' => $manpowerToday,
+            'trends' => $trends,
+        ]))->response();
     }
 
     /**
@@ -190,164 +191,6 @@ class HRDashboardController extends Controller
         }
 
         return $lookup;
-    }
-
-    /**
-     * Compute Present / Absent / On Leave daily manpower counts out of active employees.
-     *
-     * @param  array<int, true>  $cancelledLogAppIdLookup
-     * @return array{
-     *     date: string,
-     *     total_active: int,
-     *     present_count: int,
-     *     absent_count: int,
-     *     on_leave_count: int,
-     *     present_percentage: float,
-     *     absent_percentage: float,
-     *     on_leave_percentage: float
-     * }
-     */
-    private function buildDailyManpowerSnapshot(int $activeEmployeeCount, array $cancelledLogAppIdLookup = []): array
-    {
-        $today = now()->toDateString();
-        $totalActive = max($activeEmployeeCount, 0);
-
-        $toEmployeeKey = static function (?string $controlNo): string {
-            $raw = trim((string) ($controlNo ?? ''));
-            if ($raw === '') {
-                return '';
-            }
-
-            $unpadded = ltrim($raw, '0');
-
-            return $unpadded !== '' ? $unpadded : '0';
-        };
-
-        $todayApprovedLeaves = DB::table('tblLeaveApplications')
-            ->where('status', LeaveApplication::STATUS_APPROVED)
-            ->where(function ($query) use ($today): void {
-                $query->where(function ($rangeQuery) use ($today): void {
-                    $rangeQuery->where('start_date', '<=', $today)
-                        ->where('end_date', '>=', $today);
-                })->orWhere('selected_dates', 'like', '%'.$today.'%');
-            })
-            ->get(['id', 'employee_control_no', 'remarks', 'start_date', 'end_date', 'selected_dates']);
-
-        $onLeaveKeys = [];
-        foreach ($todayApprovedLeaves as $app) {
-            if (isset($cancelledLogAppIdLookup[(int) $app->id])) {
-                continue;
-            }
-
-            if ((bool) preg_match('/^cancelled\b/i', trim((string) ($app->remarks ?? '')))) {
-                continue;
-            }
-
-            $isOnLeaveToday = false;
-            $selectedDates = is_string($app->selected_dates) && $app->selected_dates !== ''
-                ? json_decode($app->selected_dates, true)
-                : (is_array($app->selected_dates) ? $app->selected_dates : []);
-
-            if (is_array($selectedDates) && $selectedDates !== []) {
-                foreach ($selectedDates as $selectedDate) {
-                    if (substr(trim((string) $selectedDate), 0, 10) === $today) {
-                        $isOnLeaveToday = true;
-                        break;
-                    }
-                }
-            } else {
-                $startStr = $this->fastIsoDate($app->start_date);
-                $endStr = $this->fastIsoDate($app->end_date);
-                if ($startStr && $endStr && $startStr <= $today && $endStr >= $today) {
-                    $isOnLeaveToday = true;
-                }
-            }
-
-            if (! $isOnLeaveToday) {
-                continue;
-            }
-
-            $key = $toEmployeeKey($app->employee_control_no) ?: 'leave-app-'.$app->id;
-            $onLeaveKeys[$key] = true;
-        }
-
-        $presentKeys = [];
-        try {
-            $todayDtrs = DailyTimeRecord::query()
-                ->where('record_date', $today)
-                ->get(['employee_control_no', 'status', 'am_arrival', 'am_departure', 'pm_arrival', 'pm_departure']);
-
-            $leaveStatuses = [
-                DailyTimeRecord::STATUS_ON_LEAVE,
-                DailyTimeRecord::STATUS_ON_LEAVE_AM,
-                DailyTimeRecord::STATUS_ON_LEAVE_PM,
-                DailyTimeRecord::STATUS_HALF_DAY,
-            ];
-            $nonPresentStatuses = [
-                DailyTimeRecord::STATUS_ABSENT,
-                DailyTimeRecord::STATUS_PENDING,
-                DailyTimeRecord::STATUS_HOLIDAY,
-                DailyTimeRecord::STATUS_REST_DAY,
-                'RESTDAY',
-            ];
-
-            foreach ($todayDtrs as $dtr) {
-                $key = $toEmployeeKey($dtr->employee_control_no);
-                if ($key === '') {
-                    continue;
-                }
-
-                $hasPunches = $dtr->am_arrival !== null
-                    || $dtr->am_departure !== null
-                    || $dtr->pm_arrival !== null
-                    || $dtr->pm_departure !== null;
-
-                $normalizedStatus = strtoupper(trim((string) ($dtr->status ?? '')));
-
-                if (
-                    $hasPunches
-                    || (
-                        $normalizedStatus !== ''
-                        && ! in_array($normalizedStatus, $leaveStatuses, true)
-                        && ! in_array($normalizedStatus, $nonPresentStatuses, true)
-                    )
-                ) {
-                    $presentKeys[$key] = true;
-                } elseif (in_array($normalizedStatus, $leaveStatuses, true)) {
-                    $onLeaveKeys[$key] = true;
-                }
-            }
-
-            $rawTodayLogs = AttendanceRawLog::query()
-                ->active()
-                ->whereDate('punch_time', $today)
-                ->get(['employee_control_no', 'biometric_pin']);
-
-            foreach ($rawTodayLogs as $rawLog) {
-                $key = $toEmployeeKey($rawLog->employee_control_no ?: $rawLog->biometric_pin);
-                if ($key !== '') {
-                    $presentKeys[$key] = true;
-                }
-            }
-        } catch (\Throwable) {
-            // Keep approved leave snapshot if BIO_DB is unavailable
-        }
-
-        $presentCount = min(count($presentKeys), $totalActive);
-        $onLeaveOnlyKeys = array_diff_key($onLeaveKeys, $presentKeys);
-        $onLeaveCount = min(count($onLeaveOnlyKeys), max($totalActive - $presentCount, 0));
-        $absentCount = max($totalActive - $presentCount - $onLeaveCount, 0);
-
-        return [
-            'date' => $today,
-            'total_active' => $totalActive,
-            'present_count' => $presentCount,
-            'absent_count' => $absentCount,
-            'on_leave_count' => $onLeaveCount,
-            'present_percentage' => $totalActive > 0 ? round(($presentCount / $totalActive) * 100, 2) : 0.0,
-            'absent_percentage' => $totalActive > 0 ? round(($absentCount / $totalActive) * 100, 2) : 0.0,
-            'on_leave_percentage' => $totalActive > 0 ? round(($onLeaveCount / $totalActive) * 100, 2) : 0.0,
-        ];
     }
 
     /**
@@ -705,27 +548,27 @@ class HRDashboardController extends Controller
     }
 
     /**
-     * Build annual leave trend analytics, including per-office leave-type breakdowns.
+     * Build annual leave trend analytics, optionally scoped to a single office.
      *
      * @param  iterable<int, object>  $applications
      * @param  array<string, object>  $employeeDirectoryByControlNo
      * @return array{
-     *     trend_year: int,
-     *     monthly_leave_trend: array<int, int>,
-     *     leave_type_monthly_trend: array<string, array<int, int>>,
-     *     leave_type_monthly_trend_by_office: array<string, array<string, array<int, int>>>,
-     *     office_options: array<int, array{label: string, value: string}>
+     *     year: int,
+     *     office: ?string,
+     *     monthly_totals: array<int, int>,
+     *     by_leave_type: array<string, array<int, int>>,
+     *     offices: array<int, array{label: string, value: string}>
      * }
      */
     private function buildDashboardTrendAnalytics(
         iterable $applications,
         array $employeeDirectoryByControlNo = [],
-        ?int $trendYear = null
+        ?int $trendYear = null,
+        ?string $selectedOffice = null
     ): array {
         $trendYear ??= (int) now()->year;
         $monthlyTrend = array_fill(0, 12, 0);
         $leaveTypeMonthlyTrend = [];
-        $leaveTypeMonthlyTrendByOffice = [];
         $officeLabelsByKey = [];
         $missingEmployeeCache = [];
         $officeAcronymCache = [];
@@ -757,12 +600,6 @@ class HRDashboardController extends Controller
                 $leaveTypeName = 'Unknown';
             }
 
-            if (! array_key_exists($leaveTypeName, $leaveTypeMonthlyTrend)) {
-                $leaveTypeMonthlyTrend[$leaveTypeName] = array_fill(0, 12, 0);
-            }
-
-            $leaveTypeMonthlyTrend[$leaveTypeName][$monthIndex]++;
-
             $resolvedEmployee = $this->resolveCachedEmployee(
                 $application->employee_control_no ?? null,
                 $employeeDirectoryByControlNo,
@@ -772,15 +609,13 @@ class HRDashboardController extends Controller
             $rawOffice = trim((string) ($resolvedEmployee?->office ?? ($application->admin_dept_name ?? '')));
             $office = $rawOffice !== '' ? $rawOffice : 'Unassigned';
 
-            if (! array_key_exists($office, $leaveTypeMonthlyTrendByOffice)) {
-                $leaveTypeMonthlyTrendByOffice[$office] = [];
-            }
+            if ($selectedOffice === null || strcasecmp($office, $selectedOffice) === 0) {
+                if (! array_key_exists($leaveTypeName, $leaveTypeMonthlyTrend)) {
+                    $leaveTypeMonthlyTrend[$leaveTypeName] = array_fill(0, 12, 0);
+                }
 
-            if (! array_key_exists($leaveTypeName, $leaveTypeMonthlyTrendByOffice[$office])) {
-                $leaveTypeMonthlyTrendByOffice[$office][$leaveTypeName] = array_fill(0, 12, 0);
+                $leaveTypeMonthlyTrend[$leaveTypeName][$monthIndex]++;
             }
-
-            $leaveTypeMonthlyTrendByOffice[$office][$leaveTypeName][$monthIndex]++;
 
             $rawEmpAcronym = trim((string) ($resolvedEmployee?->officeAcronym ?? ''));
             $adminDeptName = trim((string) ($application->admin_dept_name ?? ''));
@@ -807,15 +642,17 @@ class HRDashboardController extends Controller
             ksort($leaveTypeMonthlyTrend, SORT_NATURAL | SORT_FLAG_CASE);
         }
 
-        foreach ($leaveTypeMonthlyTrendByOffice as &$officeTrendMap) {
-            ksort($officeTrendMap, SORT_NATURAL | SORT_FLAG_CASE);
+        $labelCounts = [];
+        foreach ($officeLabelsByKey as $displayLabel) {
+            $normalizedLabel = mb_strtolower($displayLabel);
+            $labelCounts[$normalizedLabel] = ($labelCounts[$normalizedLabel] ?? 0) + 1;
         }
-        unset($officeTrendMap);
 
         $officeOptions = [];
         foreach ($officeLabelsByKey as $officeValue => $displayLabel) {
+            $isDuplicateLabel = ($labelCounts[mb_strtolower($displayLabel)] ?? 0) > 1;
             $officeOptions[] = [
-                'label' => $displayLabel,
+                'label' => $isDuplicateLabel ? $officeValue : $displayLabel,
                 'value' => $officeValue,
             ];
         }
@@ -823,11 +660,11 @@ class HRDashboardController extends Controller
         usort($officeOptions, static fn (array $left, array $right): int => strcasecmp($left['label'], $right['label']));
 
         return [
-            'trend_year' => $trendYear,
-            'monthly_leave_trend' => $monthlyTrend,
-            'leave_type_monthly_trend' => $leaveTypeMonthlyTrend,
-            'leave_type_monthly_trend_by_office' => $leaveTypeMonthlyTrendByOffice,
-            'office_options' => $officeOptions,
+            'year' => $trendYear,
+            'office' => $selectedOffice,
+            'monthly_totals' => $monthlyTrend,
+            'by_leave_type' => $leaveTypeMonthlyTrend,
+            'offices' => $officeOptions,
         ];
     }
 

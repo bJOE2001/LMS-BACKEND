@@ -176,6 +176,7 @@ class DtrDeleteRequestController extends Controller
                 'time' => $rawTime !== '' ? $rawTime : null,
                 'remark' => $remark,
                 'source' => $source,
+                'was_printed_locked' => $dtr->isSlotPrintedLocked($slotKey),
             ];
         }
 
@@ -321,6 +322,8 @@ class DtrDeleteRequestController extends Controller
         }
 
         $dtr->adjusted_slots = $currentAdjusted !== [] ? $currentAdjusted : null;
+        $remainingLocked = array_values(array_diff($dtr->getNormalizedPrintedLockedSlots(), $slotsToClear));
+        $dtr->printed_locked_slots = $remainingLocked !== [] ? $remainingLocked : null;
         $dtr->is_adjusted = true;
         $dtr->adjustment_reason = 'MANUAL_OVERRIDE';
 
@@ -407,6 +410,7 @@ class DtrDeleteRequestController extends Controller
             ], 422);
         }
 
+        $restoredLockedSlots = $dtr->getNormalizedPrintedLockedSlots();
         foreach ($snapshot as $slotKey => $entry) {
             $slotKey = (string) $slotKey;
             if (! in_array($slotKey, self::VALID_SLOTS, true) || ! is_array($entry)) {
@@ -428,10 +432,15 @@ class DtrDeleteRequestController extends Controller
             } elseif ($source === 'override' && $restoredTime !== null) {
                 $currentAdjusted[$slotKey] = 'TIME';
             }
+
+            if (! empty($entry['was_printed_locked']) && ! in_array($slotKey, $restoredLockedSlots, true)) {
+                $restoredLockedSlots[] = $slotKey;
+            }
         }
 
         $hasAdjusted = $currentAdjusted !== [];
         $dtr->adjusted_slots = $hasAdjusted ? $currentAdjusted : null;
+        $dtr->printed_locked_slots = $restoredLockedSlots !== [] ? array_values(array_unique($restoredLockedSlots)) : null;
         $dtr->is_adjusted = $hasAdjusted;
         $dtr->adjustment_reason = $hasAdjusted ? 'MANUAL_OVERRIDE' : null;
 

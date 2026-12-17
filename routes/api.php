@@ -136,6 +136,7 @@ Route::middleware(['auth:sanctum', 'password.changed'])->group(function () {
         Route::get('/dtr', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'departmentOverview']);
         Route::get('/dtr/employee/{controlNo}', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'employeeMonthlyDtr']);
         Route::post('/dtr/bulk-print', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'bulkDtr']);
+        Route::post('/dtr/log-print', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'logPrint']);
         Route::post('/dtr/{id}/adjust', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'adjust']);
         Route::post('/dtr/override', [\App\Http\Controllers\Attendance\DailyTimeRecordController::class, 'overrideTime']);
         Route::get('/dtr/delete-requests', [\App\Http\Controllers\Attendance\DtrDeleteRequestController::class, 'index']);

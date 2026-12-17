@@ -2,6 +2,8 @@
 
 namespace App\Services\Leave;
 
+use App\Http\Resources\Leave\LeaveApplicationListResource;
+use App\Http\Resources\Leave\LeaveApplicationResource;
 use App\Models\DepartmentAdmin;
 use App\Models\DepartmentHead;
 use App\Models\HRAccount;
@@ -65,6 +67,20 @@ class LeaveWorkflowService
     private function calculationService(): LeaveCalculationService
     {
         return $this->calculationService ??= app(LeaveCalculationService::class);
+    }
+
+    private function runWithReadUncommitted(callable $callback): mixed
+    {
+        if (DB::connection()->getDriverName() !== 'sqlsrv') {
+            return $callback();
+        }
+
+        DB::unprepared('SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED');
+        try {
+            return $callback();
+        } finally {
+            DB::unprepared('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+        }
     }
 
     public const HR_APPLICATION_EDIT_REQUEST_KIND = LeaveApplicationUpdateRequest::REQUEST_KIND_HR_EDIT;
@@ -1197,8 +1213,6 @@ class LeaveWorkflowService
                 'performed_by_type' => strtoupper((string) $log->performed_by_type),
                 'performed_by_id' => $log->performed_by_id !== null ? (int) $log->performed_by_id : null,
                 'actor_name' => $actorName,
-                'action_by_name' => $actorName,
-                'action_by' => $actorName,
                 'remarks' => $log->remarks,
                 'created_at' => $log->created_at?->toIso8601String(),
             ];
@@ -8558,17 +8572,14 @@ class LeaveWorkflowService
             END ASC
         ")->orderBy('created_at', 'ASC')->orderBy('id', 'ASC');
 
-        DB::unprepared('SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED');
-        try {
-            $paginator = $query->paginate($perPage, ['*'], 'page', $requestedPage);
-            $pageApplications = $paginator->getCollection();
-        } finally {
-            DB::unprepared('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
-        }
+        $paginator = $this->runWithReadUncommitted(
+            fn () => $query->paginate($perPage, ['*'], 'page', $requestedPage)
+        );
+        $pageApplications = $paginator->getCollection();
 
         $pageApplications->load(['leaveType', 'applicantAdmin.department', 'updateRequests', 'logs']);
 
-        HrisEmployee::directoryByControlNos(
+        $employeeDirectory = HrisEmployee::directoryByControlNos(
             $pageApplications
                 ->pluck('employee_control_no')
                 ->filter()
@@ -8578,24 +8589,40 @@ class LeaveWorkflowService
         );
 
         if ($employmentType !== '') {
-            $pageApplications = $pageApplications->filter(function (LeaveApplication $application) use ($employmentType, $findEmployeeByControlNo) {
+            $pageApplications = $pageApplications->filter(function (LeaveApplication $application) use ($employmentType, $employeeDirectory, $findEmployeeByControlNo) {
                 $controlNo = trim((string) ($application->employee_control_no ?? ''));
+                $normalizedControlNo = $this->normalizeControlNo($controlNo);
                 $employee = $controlNo === ''
                     ? null
-                    : ($findEmployeeByControlNo !== null
-                        ? $findEmployeeByControlNo($controlNo)
-                        : HrisEmployee::findByControlNo($controlNo));
+                    : ($employeeDirectory[$controlNo]
+                        ?? $employeeDirectory[$normalizedControlNo]
+                        ?? ($findEmployeeByControlNo !== null
+                            ? $findEmployeeByControlNo($controlNo)
+                            : HrisEmployee::findByControlNo($controlNo)));
 
                 return LeaveType::normalizeEmploymentStatusKey($employee?->status) === $employmentType;
             })->values();
         }
 
+        $actorDirectory = $this->buildWorkflowActorDirectory(
+            $pageApplications,
+            fn (LeaveApplication $app): ?object => $employeeDirectory[trim((string) ($app->employee_control_no ?? ''))]
+                ?? $employeeDirectory[$this->normalizeControlNo((string) ($app->employee_control_no ?? ''))]
+                ?? null
+        );
+
         $formattedApplications = $pageApplications
-            ->map(fn (LeaveApplication $app): array => $applicationFormatter !== null ? $applicationFormatter($app) : $app->toArray())
+            ->map(function (LeaveApplication $app) use ($actorDirectory, $employeeDirectory, $findEmployeeByControlNo, $applicationFormatter): array {
+                if ($applicationFormatter !== null) {
+                    return $applicationFormatter($app, $actorDirectory, true, $employeeDirectory);
+                }
+
+                return $this->formatApplication($app, $actorDirectory, $findEmployeeByControlNo, true, $employeeDirectory);
+            })
             ->values();
 
         return response()->json([
-            'applications' => $formattedApplications,
+            'applications' => LeaveApplicationListResource::collection($formattedApplications)->resolve(),
             'pagination' => [
                 'current_page' => $paginator->currentPage(),
                 'per_page' => $paginator->perPage(),
@@ -9068,7 +9095,9 @@ class LeaveWorkflowService
         );
 
         return response()->json([
-            'applications' => $applications->map(fn ($app) => $applicationFormatter !== null ? $applicationFormatter($app, $actorDirectory, true, $employeeDirectory) : $this->formatApplication($app, $actorDirectory, null, true, $employeeDirectory)),
+            'applications' => LeaveApplicationListResource::collection(
+                $applications->map(fn ($app) => $applicationFormatter !== null ? $applicationFormatter($app, $actorDirectory, true, $employeeDirectory) : $this->formatApplication($app, $actorDirectory, null, true, $employeeDirectory))
+            )->resolve(),
         ]);
     }
 
@@ -9109,7 +9138,7 @@ class LeaveWorkflowService
             : $this->formatApplication($application);
 
         return response()->json([
-            'application' => array_replace($workflowPayload, $detailPayload),
+            'application' => LeaveApplicationResource::make(array_replace($workflowPayload, $detailPayload))->resolve(),
         ]);
     }
 
@@ -9332,7 +9361,9 @@ class LeaveWorkflowService
             ->get();
 
         return response()->json([
-            'applications' => $applications->map(fn (LeaveApplication $app) => $applicationFormatter !== null ? $applicationFormatter($app) : $app->toArray()),
+            'applications' => LeaveApplicationResource::collection(
+                $applications->map(fn (LeaveApplication $app) => $applicationFormatter !== null ? $applicationFormatter($app) : $app->toArray())
+            )->resolve(),
         ]);
     }
 
@@ -9377,7 +9408,9 @@ class LeaveWorkflowService
             ->get();
 
         return response()->json([
-            'applications' => $applications->map(fn (LeaveApplication $app) => $applicationFormatter !== null ? $applicationFormatter($app) : $app->toArray()),
+            'applications' => LeaveApplicationResource::collection(
+                $applications->map(fn (LeaveApplication $app) => $applicationFormatter !== null ? $applicationFormatter($app) : $app->toArray())
+            )->resolve(),
         ]);
     }
 
@@ -9415,13 +9448,10 @@ class LeaveWorkflowService
 
         $listQuery->orderByDesc('updated_at')->orderByDesc('id');
 
-        DB::unprepared('SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED');
-        try {
-            $paginator = $listQuery->paginate($perPage, ['*'], 'page', $requestedPage);
-            $pageApplications = $paginator->getCollection();
-        } finally {
-            DB::unprepared('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
-        }
+        $paginator = $this->runWithReadUncommitted(
+            fn () => $listQuery->paginate($perPage, ['*'], 'page', $requestedPage)
+        );
+        $pageApplications = $paginator->getCollection();
 
         $pageApplications->load([
             'leaveType',
@@ -9430,14 +9460,28 @@ class LeaveWorkflowService
             'logs',
         ]);
 
+        $employeeDirectory = HrisEmployee::directoryByControlNos(
+            $pageApplications
+                ->pluck('employee_control_no')
+                ->filter()
+                ->unique()
+                ->values()
+                ->all()
+        );
+
         $actorDirectory = $actorDirectoryBuilder !== null
             ? $actorDirectoryBuilder($pageApplications)
-            : $this->buildWorkflowActorDirectory($pageApplications);
+            : $this->buildWorkflowActorDirectory(
+                $pageApplications,
+                fn (LeaveApplication $app): ?object => $employeeDirectory[trim((string) ($app->employee_control_no ?? ''))]
+                    ?? $employeeDirectory[$this->normalizeControlNo((string) ($app->employee_control_no ?? ''))]
+                    ?? null
+            );
 
-        $formatted = $pageApplications->map(function (LeaveApplication $app) use ($actorDirectory, $applicationFormatter): array {
+        $formatted = $pageApplications->map(function (LeaveApplication $app) use ($actorDirectory, $employeeDirectory, $applicationFormatter): array {
             $formattedApp = $applicationFormatter !== null
-                ? $applicationFormatter($app, $actorDirectory)
-                : $this->formatApplication($app, $actorDirectory);
+                ? $applicationFormatter($app, $actorDirectory, true, $employeeDirectory)
+                : $this->formatApplication($app, $actorDirectory, null, true, $employeeDirectory);
             $cancellationType = $this->resolveApplicationCancellationType($app);
             $cancellationDetails = $this->resolveApplicationCancellationDetails($app, $cancellationType);
 
@@ -9453,7 +9497,7 @@ class LeaveWorkflowService
         });
 
         return response()->json([
-            'applications' => $formatted->all(),
+            'applications' => LeaveApplicationListResource::collection($formatted)->resolve(),
             'counts' => [
                 'all' => $totalAll,
                 'approved_cancellations' => $totalApproved,
@@ -9493,9 +9537,8 @@ class LeaveWorkflowService
             $query->whereNot($approvedCancelCondition);
         }
 
-        DB::unprepared('SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED');
-        try {
-            $applications = $query
+        $applications = $this->runWithReadUncommitted(
+            fn () => $query
                 ->with([
                     'leaveType',
                     'applicantAdmin.department',
@@ -9505,10 +9548,8 @@ class LeaveWorkflowService
                 ->orderByDesc('updated_at')
                 ->orderByDesc('id')
                 ->limit(1000)
-                ->get();
-        } finally {
-            DB::unprepared('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
-        }
+                ->get()
+        );
 
         $actorDirectory = $actorDirectoryBuilder !== null
             ? $actorDirectoryBuilder($applications)
@@ -9533,7 +9574,7 @@ class LeaveWorkflowService
         });
 
         return response()->json([
-            'applications' => $formatted->all(),
+            'applications' => LeaveApplicationResource::collection($formatted)->resolve(),
         ]);
     }
 
@@ -9579,7 +9620,7 @@ class LeaveWorkflowService
             : $application->toArray();
 
         return response()->json([
-            'application' => array_replace($workflowPayload, $detailPayload),
+            'application' => LeaveApplicationResource::make(array_replace($workflowPayload, $detailPayload))->resolve(),
         ]);
     }
 
@@ -10446,12 +10487,14 @@ class LeaveWorkflowService
             'ui_variant' => $employeeContext['ui_variant'] ?? null,
             'employee' => $employeeContext,
             'leave_types' => $leaveTypes,
-            'applications' => $applications
-                ->map(fn (LeaveApplication $app) => $ermsApplicationFormatter !== null
-                    ? $ermsApplicationFormatter($app, $actorDirectory)
-                    : $app->toArray()
-                )
-                ->values(),
+            'applications' => LeaveApplicationResource::collection(
+                $applications
+                    ->map(fn (LeaveApplication $app) => $ermsApplicationFormatter !== null
+                        ? $ermsApplicationFormatter($app, $actorDirectory)
+                        : $app->toArray()
+                    )
+                    ->values()
+            )->resolve(),
         ]);
     }
 
@@ -10526,9 +10569,7 @@ class LeaveWorkflowService
             : null;
 
         $applicationPayload['leaveBalance'] = $currentLeaveBalance;
-        $applicationPayload['leaveBalances'] = $leaveBalanceSnapshot;
         $applicationPayload['leave_balances'] = $leaveBalanceSnapshot;
-        $applicationPayload['employee_leave_balances'] = $leaveBalanceSnapshot;
         $applicationPayload['certificationLeaveCredits'] = $certificationLeaveCredits;
         $applicationPayload['certification_leave_credits'] = $certificationLeaveCredits;
 
@@ -10538,7 +10579,7 @@ class LeaveWorkflowService
 
         return response()->json([
             ...$controlNoPayload,
-            'application' => $applicationPayload,
+            'application' => LeaveApplicationResource::make($applicationPayload)->resolve(),
         ]);
     }
 
@@ -11371,11 +11412,10 @@ class LeaveWorkflowService
             : $app->leaveType?->name;
 
         return [
-            'id' => $app->id,
+            'id' => (int) $app->id,
             'document_verification' => $documentVerification,
-            'documentVerification' => $documentVerification,
             'employee_control_no' => $app->employee_control_no ? (string) $app->employee_control_no : null,
-            'leave_type_id' => $app->leave_type_id,
+            'leave_type_id' => $app->leave_type_id !== null ? (int) $app->leave_type_id : null,
             'leave_type_name' => $displayLeaveTypeName,
             'start_date' => $app->start_date?->toDateString(),
             'end_date' => $app->end_date?->toDateString(),
@@ -11393,7 +11433,6 @@ class LeaveWorkflowService
             'reason' => $resolvedReason,
             'reason_purpose' => $resolvedReason,
             'details_of_leave' => $resolvedDetailsOfLeave,
-            'detailsOfLeave' => $resolvedDetailsOfLeave,
             'pay_mode' => $normalizedPayMode,
             'allow_sl_vl_cross_deduction' => (bool) ($app->allow_sl_vl_cross_deduction ?? false),
             'pay_status' => $withoutPay ? 'Without Pay' : 'With Pay',
@@ -11441,7 +11480,6 @@ class LeaveWorkflowService
             'latest_update_reviewed_at' => $latestUpdateMeta['reviewed_at']?->toIso8601String(),
             'latest_update_review_remarks' => $latestUpdateMeta['review_remarks'],
             'update_requests' => $this->formatApplicationUpdateRequests($app),
-            'updateRequests' => $this->formatApplicationUpdateRequests($app),
             'rejection_reason' => $app->status === LeaveApplication::STATUS_REJECTED && ! $isCancelled ? $app->remarks : null,
             'surname' => $resolvedEmployee?->surname,
             'firstname' => $resolvedEmployee?->firstname,
@@ -11499,7 +11537,6 @@ class LeaveWorkflowService
             'has_hr_released' => $hrReleasedLog !== null,
             'hasHrReleased' => $hrReleasedLog !== null,
             'status_history' => $statusHistory,
-            'logs' => $statusHistory,
             'employee' => $resolvedEmployee ? [
                 'control_no' => $resolvedEmployee->control_no,
                 'firstname' => $resolvedEmployee->firstname,
@@ -11631,7 +11668,7 @@ class LeaveWorkflowService
                 ->values()
             : collect();
 
-        if ($actorDirectory === null && $logs->isNotEmpty()) {
+        if ($actorDirectory === null && $logs->isNotEmpty() && ! $forIndex) {
             $actorDirectory = $this->buildWorkflowActorDirectory([$app]);
         }
 
@@ -11647,23 +11684,24 @@ class LeaveWorkflowService
             fn (LeaveApplicationLog $log) => $log->action === LeaveApplicationLog::ACTION_HR_RELEASED
                 && strtoupper((string) $log->performed_by_type) === LeaveApplicationLog::PERFORMER_HR
         );
-        $statusHistory = $this->buildWorkflowStatusHistory(
-            $logs,
-            $actorDirectory,
-            $applicantName,
-            fn ($val) => $this->normalizeControlNo($val)
-        );
+        $statusHistory = $forIndex
+            ? []
+            : $this->buildWorkflowStatusHistory(
+                $logs,
+                $actorDirectory,
+                $applicantName,
+                fn ($val) => $this->normalizeControlNo($val)
+            );
 
         $effectiveRecallDateKeys = $this->resolveEffectiveStoredRecallDateKeys($app);
 
         $data = [
-            'id' => $app->id,
+            'id' => (int) $app->id,
             'document_verification' => $documentVerification,
-            'documentVerification' => $documentVerification,
             'employee_control_no' => $app->employee_control_no,
-            'applicant_admin_id' => $app->applicant_admin_id,
+            'applicant_admin_id' => $app->applicant_admin_id !== null ? (int) $app->applicant_admin_id : null,
             'is_department_head' => $this->isDepartmentHeadRecord($resolvedEmployee?->control_no ?? $app->employee_control_no),
-            'leave_type_id' => $app->leave_type_id,
+            'leave_type_id' => $app->leave_type_id !== null ? (int) $app->leave_type_id : null,
             'leaveType' => $displayLeaveTypeName,
             'leave_type_name' => $displayLeaveTypeName,
             'startDate' => $app->start_date ? \Carbon\Carbon::parse($app->start_date)->toDateString() : null,
@@ -11674,7 +11712,6 @@ class LeaveWorkflowService
             'duration_label' => self::formatDays($durationDays),
             'reason' => $app->reason,
             'details_of_leave' => $app->details_of_leave,
-            'detailsOfLeave' => $app->details_of_leave,
             'status' => $displayStatus,
             'rawStatus' => $app->status,
             'queue_group_status' => $queueMeta['group_status'],
@@ -11712,8 +11749,7 @@ class LeaveWorkflowService
             'latest_update_requested_at' => $latestUpdateMeta['requested_at']?->toIso8601String(),
             'latest_update_reviewed_at' => $latestUpdateMeta['reviewed_at']?->toIso8601String(),
             'latest_update_review_remarks' => $latestUpdateMeta['review_remarks'],
-            'update_requests' => $this->formatApplicationUpdateRequests($app),
-            'updateRequests' => $this->formatApplicationUpdateRequests($app),
+            'update_requests' => $forIndex ? [] : $this->formatApplicationUpdateRequests($app),
             'selected_dates' => $app->resolvedSelectedDates(),
             'selected_date_pay_status' => $selectedDatePayStatus,
             'selected_date_coverage' => is_array($app->selected_date_coverage) ? $app->selected_date_coverage : null,
@@ -11723,12 +11759,7 @@ class LeaveWorkflowService
             'selectedDateHalfDayPeriod' => is_array($app->selected_date_half_day_portion) ? $app->selected_date_half_day_portion : null,
             'selected_date_halfday_period' => is_array($app->selected_date_half_day_portion) ? $app->selected_date_half_day_portion : null,
             'selected_date_deduction' => is_array($app->selected_date_deduction) ? $app->selected_date_deduction : null,
-            'selectedDateDeduction' => is_array($app->selected_date_deduction) ? $app->selected_date_deduction : null,
-            'deductible_days_by_date' => is_array($app->selected_date_deduction) ? $app->selected_date_deduction : null,
             'selected_date_without_pay' => is_array($app->selected_date_without_pay) ? $app->selected_date_without_pay : null,
-            'selectedDateWithoutPay' => is_array($app->selected_date_without_pay) ? $app->selected_date_without_pay : null,
-            'without_pay_days_by_date' => is_array($app->selected_date_without_pay) ? $app->selected_date_without_pay : null,
-            'wop_days_by_date' => is_array($app->selected_date_without_pay) ? $app->selected_date_without_pay : null,
             'commutation' => $app->commutation ?? 'Not Requested',
             'pay_mode' => $normalizedPayMode,
             'allow_sl_vl_cross_deduction' => (bool) ($app->allow_sl_vl_cross_deduction ?? false),
@@ -11761,14 +11792,13 @@ class LeaveWorkflowService
             'withoutPayDays' => $withoutPayDays,
             'cto_deducted_hours' => $ctoDeductedHours,
             'leaveBalance' => $currentLeaveBalance,
-            'leaveBalances' => $leaveBalanceSnapshot,
             'leave_balances' => $leaveBalanceSnapshot,
-            'employee_leave_balances' => $leaveBalanceSnapshot,
             'certificationLeaveCredits' => $forIndex ? [] : $this->certificationService()->resolveCertificationLeaveCredits($app, $leaveBalanceSnapshot),
-            'admin_id' => $app->admin_id,
-            'hr_id' => $app->hr_id,
+            'admin_id' => $app->admin_id !== null ? (int) $app->admin_id : null,
+            'hr_id' => $app->hr_id !== null ? (int) $app->hr_id : null,
             'admin_approved_at' => $app->admin_approved_at?->toIso8601String(),
             'hr_approved_at' => $app->hr_approved_at?->toIso8601String(),
+            'hr_action_at' => $app->hr_approved_at?->toIso8601String(),
             'received_at' => $hrReceivedLog?->created_at?->toIso8601String(),
             'receivedAt' => $hrReceivedLog?->created_at?->toIso8601String(),
             'hr_received_at' => $hrReceivedLog?->created_at?->toIso8601String(),
@@ -11784,7 +11814,6 @@ class LeaveWorkflowService
             'has_hr_released' => $hrReleasedLog !== null,
             'hasHrReleased' => $hrReleasedLog !== null,
             'status_history' => $statusHistory,
-            'logs' => $statusHistory,
             'recallEffectiveDate' => $app->recall_effective_date?->toDateString(),
             'recall_effective_date' => $app->recall_effective_date?->toDateString(),
             'recallSelectedDates' => $effectiveRecallDateKeys !== [] ? $effectiveRecallDateKeys : null,
@@ -11794,8 +11823,6 @@ class LeaveWorkflowService
             'middlename' => $resolvedEmployee?->middlename,
             'employeeName' => $applicantName,
             'employee_name' => $applicantName,
-            'applicantName' => $applicantName,
-            'applicant_name' => $applicantName,
             'office' => $office,
             'position' => $employeeInfo['position'],
             'salary' => $employeeInfo['salary'],

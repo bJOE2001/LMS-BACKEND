@@ -796,6 +796,8 @@ class DtrDeleteRequestTest extends TestCase
             $table->string('adjusted_slots', 150)->nullable();
             $table->string('workload_undertaken', 500)->nullable();
             $table->string('workload_quantity', 100)->nullable();
+            $table->text('printed_locked_slots')->nullable();
+            $table->timestamp('last_printed_at')->nullable();
             $table->timestamps();
 
             $table->unique(['employee_control_no', 'record_date'], 'UQ_tblDailyTimeRecords_control_no_date');

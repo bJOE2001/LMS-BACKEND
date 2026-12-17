@@ -679,6 +679,12 @@ class DtrCalculationService
                     $insertRow['workload_quantity'] = $payload['workload_quantity'];
                 }
 
+                if ($existingDtr !== null && ($existingDtr->printed_locked_slots !== null || $existingDtr->last_printed_at !== null)) {
+                    $lockedSlots = $existingDtr->printed_locked_slots;
+                    $insertRow['printed_locked_slots'] = is_array($lockedSlots) ? json_encode($lockedSlots) : $lockedSlots;
+                    $insertRow['last_printed_at'] = $existingDtr->last_printed_at;
+                }
+
                 $pendingInserts[] = [
                     'canonical_control_no' => $canonicalControlNo,
                     'date_str' => $dateStr,
@@ -703,6 +709,7 @@ class DtrCalculationService
             $rows = array_column($chunk, 'row');
             $hasWorkload = false;
             $hasQuantity = false;
+            $hasPrintedLock = false;
             foreach ($rows as $rowItem) {
                 if (array_key_exists('workload_undertaken', $rowItem)) {
                     $hasWorkload = true;
@@ -710,14 +717,25 @@ class DtrCalculationService
                 if (array_key_exists('workload_quantity', $rowItem)) {
                     $hasQuantity = true;
                 }
+                if (array_key_exists('printed_locked_slots', $rowItem) || array_key_exists('last_printed_at', $rowItem)) {
+                    $hasPrintedLock = true;
+                }
             }
-            if ($hasWorkload || $hasQuantity) {
+            if ($hasWorkload || $hasQuantity || $hasPrintedLock) {
                 foreach ($rows as $idx => $rowItem) {
                     if ($hasWorkload && ! array_key_exists('workload_undertaken', $rowItem)) {
                         $rows[$idx]['workload_undertaken'] = null;
                     }
                     if ($hasQuantity && ! array_key_exists('workload_quantity', $rowItem)) {
                         $rows[$idx]['workload_quantity'] = null;
+                    }
+                    if ($hasPrintedLock) {
+                        if (! array_key_exists('printed_locked_slots', $rowItem)) {
+                            $rows[$idx]['printed_locked_slots'] = null;
+                        }
+                        if (! array_key_exists('last_printed_at', $rowItem)) {
+                            $rows[$idx]['last_printed_at'] = null;
+                        }
                     }
                 }
             }
