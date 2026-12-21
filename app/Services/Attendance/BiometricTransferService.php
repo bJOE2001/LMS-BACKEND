@@ -52,6 +52,7 @@ class BiometricTransferService
      *     source_devices?: array<int, string>,
      *     commands_queued?: int,
      *     templates_transferred?: int,
+     *     credentials_transferred?: bool,
      *     requires_local_scan?: bool,
      *     transfer_log_id?: int|null
      * }
@@ -222,7 +223,9 @@ class BiometricTransferService
             $sourceOfficeName = $this->resolveOfficeName($sourceDepartmentId);
             $sourceDeviceSn = count($sourceSns) > 0 ? implode(', ', $sourceSns) : null;
 
-            // 3. Before deleting from source LAN_POLL devices, harvest any uncached LAN_POLL templates into BIO_DB
+            // 3. Before deleting from source LAN_POLL devices, harvest any uncached templates or credentials into BIO_DB
+            $hasCachedCredentials = $enrollment?->hasAuthCredentials() ?? false;
+            $pulledFromSourceLan = false;
             foreach ($sourceDevices as $srcDevice) {
                 if ($srcDevice->communication_mode === BiometricDevice::MODE_LAN_POLL) {
                     $srcMode = $srcDevice->getTemplateCommunicationMode();
@@ -231,21 +234,30 @@ class BiometricTransferService
                         ->where('communication_mode', $srcMode)
                         ->exists();
 
-                    if (! $hasCached) {
+                    if (! $hasCached || ! $hasCachedCredentials) {
                         $this->lanTemplateService->pullTemplatesFromDevice($srcDevice, $canonicalControlNo);
+                        $pulledFromSourceLan = true;
                     }
                 }
             }
 
-            // 4. Provision employee + matching communication_mode templates to target terminal(s)
+            if ($pulledFromSourceLan && $enrollment) {
+                $enrollment = $enrollment->fresh();
+            }
+
+            // 4. Provision employee + matching communication_mode templates + stored credentials to target terminal(s)
             $totalCommandsQueued = 0;
             $maxTemplatesTransferred = 0;
+            $anyCredentialsTransferred = false;
 
             foreach ($targetDevices as $targetDevice) {
                 $prov = $this->provisionEmployeeToDevice($targetDevice, $canonicalControlNo, $fullName, $userId);
                 $totalCommandsQueued += $prov['commands_queued'];
                 if ($prov['templates_transferred'] > $maxTemplatesTransferred) {
                     $maxTemplatesTransferred = $prov['templates_transferred'];
+                }
+                if ($prov['credentials_transferred']) {
+                    $anyCredentialsTransferred = true;
                 }
             }
 
@@ -254,7 +266,7 @@ class BiometricTransferService
                 $totalCommandsQueued += $this->removeEmployeeFromDevice($sourceDevice, $canonicalControlNo, $fullName, $userId);
             }
 
-            $requiresLocalScan = $maxTemplatesTransferred === 0;
+            $requiresLocalScan = $maxTemplatesTransferred === 0 && ! $anyCredentialsTransferred;
 
             // 6. Update BiometricEnrollment record
             if (! $enrollment) {
@@ -271,7 +283,7 @@ class BiometricTransferService
                 : 'previous terminal';
 
             $enrollment->employee_name = $fullName;
-            $enrollment->status = ($maxTemplatesTransferred > 0 || $enrollment->isRegistered())
+            $enrollment->status = ($maxTemplatesTransferred > 0 || $anyCredentialsTransferred || $enrollment->hasAuthCredentials() || $enrollment->isRegistered())
                 ? BiometricEnrollment::STATUS_REGISTERED
                 : BiometricEnrollment::STATUS_PENDING_ENROLLMENT;
             $enrollment->enrolled_at = $enrollment->enrolled_at ?? now();
@@ -279,14 +291,22 @@ class BiometricTransferService
             $enrollment->synced_devices = $targetSns;
             $enrollment->notes = $requiresLocalScan
                 ? "Provisioned PIN on {$departmentLabel} ({$targetName}, {$primaryMode}); local {$primaryMode} biometric scan required."
-                : "Transferred {$maxTemplatesTransferred} {$primaryMode} template(s) exclusively to {$departmentLabel} ({$targetName}), deleted from {$sourceNames}";
+                : ($maxTemplatesTransferred > 0 && $anyCredentialsTransferred
+                    ? "Transferred {$maxTemplatesTransferred} {$primaryMode} template(s) and password/card credentials exclusively to {$departmentLabel} ({$targetName}), deleted from {$sourceNames}"
+                    : ($anyCredentialsTransferred
+                        ? "Transferred password/card credentials exclusively to {$departmentLabel} ({$targetName}), deleted from {$sourceNames}"
+                        : "Transferred {$maxTemplatesTransferred} {$primaryMode} template(s) exclusively to {$departmentLabel} ({$targetName}), deleted from {$sourceNames}"));
             $enrollment->save();
 
             $successMsg = $requiresLocalScan
                 ? 'Profile provisioned; scan needed'
-                : ($maxTemplatesTransferred > 0
-                    ? "Transferred ({$maxTemplatesTransferred} template synced)"
-                    : 'Transferred biometrics');
+                : ($maxTemplatesTransferred > 0 && $anyCredentialsTransferred
+                    ? "Transferred ({$maxTemplatesTransferred} template + credentials synced)"
+                    : ($anyCredentialsTransferred
+                        ? 'Transferred (password/card credentials synced)'
+                        : ($maxTemplatesTransferred > 0
+                            ? "Transferred ({$maxTemplatesTransferred} template synced)"
+                            : 'Transferred biometrics')));
 
             // 7. Audit Transaction in tblBiometricTransferLogs
             $log = $this->recordTransferLog([
@@ -315,6 +335,7 @@ class BiometricTransferService
                 'source_devices' => $sourceSns,
                 'commands_queued' => max(1, $totalCommandsQueued),
                 'templates_transferred' => $maxTemplatesTransferred,
+                'credentials_transferred' => $anyCredentialsTransferred,
                 'requires_local_scan' => $requiresLocalScan,
                 'transfer_log_id' => $log?->id,
                 'message' => $successMsg,
@@ -387,6 +408,7 @@ class BiometricTransferService
         $oldDevice = $oldDevices->first();
 
         try {
+            $hasCachedCredentials = $enrollment?->hasAuthCredentials() ?? false;
             foreach ($oldDevices as $dev) {
                 if ($dev->communication_mode === BiometricDevice::MODE_LAN_POLL) {
                     $commMode = $dev->getTemplateCommunicationMode();
@@ -395,7 +417,7 @@ class BiometricTransferService
                         ->where('communication_mode', $commMode)
                         ->exists();
 
-                    if (! $hasCached) {
+                    if (! $hasCached || ! $hasCachedCredentials) {
                         $this->lanTemplateService->pullTemplatesFromDevice($dev, $canonicalControlNo);
                     }
                 }
@@ -461,6 +483,7 @@ class BiometricTransferService
      * @return array{
      *     commands_queued: int,
      *     templates_transferred: int,
+     *     credentials_transferred: bool,
      *     user_provisioned: bool,
      *     communication_mode: string,
      *     requires_local_scan: bool
@@ -506,13 +529,15 @@ class BiometricTransferService
             );
 
             $pushedTemplates = $pushResult['templates_pushed'];
+            $credentialsPushed = (bool) ($pushResult['credentials_pushed'] ?? false);
 
             return [
                 'commands_queued' => $pushResult['user_pushed'] ? (1 + $pushedTemplates) : 0,
                 'templates_transferred' => $pushedTemplates,
+                'credentials_transferred' => $credentialsPushed,
                 'user_provisioned' => $pushResult['user_pushed'],
                 'communication_mode' => $targetMode,
-                'requires_local_scan' => $pushedTemplates === 0,
+                'requires_local_scan' => $pushedTemplates === 0 && ! $credentialsPushed,
             ];
         }
 
@@ -562,6 +587,7 @@ class BiometricTransferService
      * @return array{
      *     commands_queued: int,
      *     templates_transferred: int,
+     *     credentials_transferred: bool,
      *     user_provisioned: bool,
      *     communication_mode: string,
      *     requires_local_scan: bool
@@ -580,6 +606,7 @@ class BiometricTransferService
             return [
                 'commands_queued' => 0,
                 'templates_transferred' => 0,
+                'credentials_transferred' => false,
                 'user_provisioned' => false,
                 'communication_mode' => $communicationMode,
                 'requires_local_scan' => true,
@@ -592,10 +619,22 @@ class BiometricTransferService
             ->where('status', BiometricDeviceCommand::STATUS_PENDING)
             ->delete();
 
+        $normalizedControlNo = ltrim(trim($controlNo), '0');
+        $enrollment = BiometricEnrollment::query()
+            ->where('employee_control_no', $controlNo)
+            ->when($normalizedControlNo !== '' && $normalizedControlNo !== $controlNo, function ($query) use ($normalizedControlNo): void {
+                $query->orWhere('employee_control_no', $normalizedControlNo);
+            })
+            ->first();
+
+        $devicePassword = trim((string) ($enrollment?->device_password ?? ''));
+        $cardNumber = trim((string) ($enrollment?->card_number ?? ''));
+        $credentialsTransferred = $devicePassword !== '' || $cardNumber !== '';
+
         BiometricDeviceCommand::query()->create([
             'device_serial_number' => $sn,
             'command_type' => BiometricDeviceCommand::CMD_DATA_USER,
-            'command_payload' => BiometricDeviceCommand::buildDataUserCommand($controlNo, $fullName),
+            'command_payload' => BiometricDeviceCommand::buildDataUserCommand($controlNo, $fullName, 0, $devicePassword, $cardNumber),
             'employee_control_no' => $controlNo,
             'employee_name' => $fullName,
             'status' => BiometricDeviceCommand::STATUS_PENDING,
@@ -631,9 +670,10 @@ class BiometricTransferService
         return [
             'commands_queued' => 1 + $templatesQueued,
             'templates_transferred' => $templatesQueued,
+            'credentials_transferred' => $credentialsTransferred,
             'user_provisioned' => true,
             'communication_mode' => $communicationMode,
-            'requires_local_scan' => $templatesQueued === 0,
+            'requires_local_scan' => $templatesQueued === 0 && ! $credentialsTransferred,
         ];
     }
 

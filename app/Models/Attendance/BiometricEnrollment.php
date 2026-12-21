@@ -25,6 +25,8 @@ class BiometricEnrollment extends Model
     protected $fillable = [
         'employee_control_no',
         'employee_name',
+        'device_password',
+        'card_number',
         'status',
         'enrollment_device_sn',
         'enrolled_at',
@@ -33,13 +35,39 @@ class BiometricEnrollment extends Model
         'notes',
     ];
 
+    /**
+     * @var array<int, string>
+     */
+    protected $hidden = [
+        'device_password',
+    ];
+
+    /**
+     * @return array<string, string>
+     */
     protected function casts(): array
     {
         return [
+            'device_password' => 'encrypted',
             'enrolled_at' => 'datetime',
             'enrolled_by_user_id' => 'integer',
             'synced_devices' => 'array',
         ];
+    }
+
+    public function hasDevicePassword(): bool
+    {
+        return trim((string) ($this->device_password ?? '')) !== '';
+    }
+
+    public function hasCardNumber(): bool
+    {
+        return trim((string) ($this->card_number ?? '')) !== '';
+    }
+
+    public function hasAuthCredentials(): bool
+    {
+        return $this->hasDevicePassword() || $this->hasCardNumber();
     }
 
     public function isRegistered(): bool

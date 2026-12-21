@@ -293,7 +293,9 @@ class BiometricRegistrationController extends Controller
         );
 
         $templatesTransferred = 0;
+        $credentialsTransferred = false;
         $requiresLocalScan = true;
+        $commMode = $device->getTemplateCommunicationMode();
 
         if ($device->communication_mode === 'LAN_POLL') {
             $pushResult = $this->lanTemplateService->pushEmployeeToDevice($device, $controlNo, $fullName, true);
@@ -319,11 +321,13 @@ class BiometricRegistrationController extends Controller
             }
 
             $templatesTransferred = (int) ($pushResult['templates_pushed'] ?? 0);
-            $requiresLocalScan = $templatesTransferred === 0;
+            $credentialsTransferred = (bool) ($pushResult['credentials_pushed'] ?? false);
+            $requiresLocalScan = $templatesTransferred === 0 && ! $credentialsTransferred;
         } else {
             $provision = $this->transferService->provisionEmployeeToDevice($device, $controlNo, $fullName, $request->user()->id);
             $templatesTransferred = (int) ($provision['templates_transferred'] ?? 0);
-            $requiresLocalScan = (bool) ($provision['requires_local_scan'] ?? true);
+            $credentialsTransferred = (bool) ($provision['credentials_transferred'] ?? false);
+            $requiresLocalScan = (bool) ($provision['requires_local_scan'] ?? ($templatesTransferred === 0 && ! $credentialsTransferred));
         }
 
         $existingSynced = is_array($enrollment->synced_devices) ? $enrollment->synced_devices : [];
@@ -331,8 +335,10 @@ class BiometricRegistrationController extends Controller
             $existingSynced[] = $deviceSn;
         }
 
+        $isRegistered = $templatesTransferred > 0 || $credentialsTransferred || $enrollment->hasAuthCredentials();
+
         $enrollment->update([
-            'status' => $templatesTransferred > 0 ? BiometricEnrollment::STATUS_REGISTERED : BiometricEnrollment::STATUS_PENDING_ENROLLMENT,
+            'status' => $isRegistered ? BiometricEnrollment::STATUS_REGISTERED : BiometricEnrollment::STATUS_PENDING_ENROLLMENT,
             'enrollment_device_sn' => $deviceSn,
             'enrolled_at' => $enrollment->enrolled_at ?? now(),
             'enrolled_by_user_id' => $enrollment->enrolled_by_user_id ?? $request->user()?->id,
@@ -341,9 +347,13 @@ class BiometricRegistrationController extends Controller
 
         $remarks = $requiresLocalScan
             ? 'Registration initiated; awaiting scan'
-            : ($templatesTransferred > 0
-                ? "Registered ({$templatesTransferred} template synced)"
-                : 'Registration completed');
+            : ($templatesTransferred > 0 && $credentialsTransferred
+                ? "Registered ({$templatesTransferred} template + credentials synced)"
+                : ($credentialsTransferred
+                    ? 'Registered (password/card credentials synced)'
+                    : ($templatesTransferred > 0
+                        ? "Registered ({$templatesTransferred} template synced)"
+                        : 'Registration completed')));
 
         $transferLog = BiometricTransferLog::query()->create([
             'employee_control_no' => $controlNo,
@@ -361,11 +371,16 @@ class BiometricRegistrationController extends Controller
 
         $message = $requiresLocalScan
             ? "Registration initiated for {$fullName} on {$device->device_name}. Please step up to the device to scan."
-            : "Successfully pushed {$fullName} and {$templatesTransferred} {$commMode} template(s) to {$device->device_name}.";
+            : ($templatesTransferred > 0 && $credentialsTransferred
+                ? "Successfully pushed {$fullName}, credentials, and {$templatesTransferred} {$commMode} template(s) to {$device->device_name}."
+                : ($credentialsTransferred
+                    ? "Successfully pushed {$fullName} and password/card credentials to {$device->device_name}."
+                    : "Successfully pushed {$fullName} and {$templatesTransferred} {$commMode} template(s) to {$device->device_name}."));
 
         return response()->json([
             'message' => $message,
             'templates_transferred' => $templatesTransferred,
+            'credentials_transferred' => $credentialsTransferred,
             'requires_local_scan' => $requiresLocalScan,
             'transfer_log_id' => $transferLog->id,
             'command_id' => $transferLog->id,
@@ -484,11 +499,14 @@ class BiometricRegistrationController extends Controller
             $account->id
         );
 
+        $credentialsTransferred = (bool) ($provision['credentials_transferred'] ?? false);
+        $hasSyncedAccess = $provision['templates_transferred'] > 0 || $credentialsTransferred;
+
         if (! $enrollment) {
             $enrollment = BiometricEnrollment::query()->create([
                 'employee_control_no' => $controlNo,
                 'employee_name' => $fullName,
-                'status' => $provision['templates_transferred'] > 0
+                'status' => $hasSyncedAccess
                     ? BiometricEnrollment::STATUS_REGISTERED
                     : BiometricEnrollment::STATUS_PENDING_ENROLLMENT,
                 'enrolled_at' => now(),
@@ -500,9 +518,13 @@ class BiometricRegistrationController extends Controller
                 $controlNo,
                 $fullName,
                 BiometricTransferLog::STATUS_SUCCESS,
-                $provision['templates_transferred'] > 0
-                    ? "New biometric enrollment created; synced {$provision['templates_transferred']} template(s) to {$deviceSn}."
-                    : "New biometric enrollment created (pending scan) via office pull to {$deviceSn}.",
+                $provision['templates_transferred'] > 0 && $credentialsTransferred
+                    ? "New biometric enrollment created; synced {$provision['templates_transferred']} template(s) and credentials to {$deviceSn}."
+                    : ($credentialsTransferred
+                        ? "New biometric enrollment created; synced password/card credentials to {$deviceSn}."
+                        : ($provision['templates_transferred'] > 0
+                            ? "New biometric enrollment created; synced {$provision['templates_transferred']} template(s) to {$deviceSn}."
+                            : "New biometric enrollment created (pending scan) via office pull to {$deviceSn}.")),
                 $deviceSn,
                 (int) $account->department_id,
                 $this->resolveOfficeAcronym($device->department_id, $device->department_name) ?: 'CHRMO',
@@ -514,6 +536,10 @@ class BiometricRegistrationController extends Controller
             if (! in_array($deviceSn, $synced, true)) {
                 $synced[] = $deviceSn;
                 $enrollment->synced_devices = $synced;
+                $needsSave = true;
+            }
+            if ($hasSyncedAccess && ! $enrollment->isRegistered()) {
+                $enrollment->status = BiometricEnrollment::STATUS_REGISTERED;
                 $needsSave = true;
             }
             if ($enrollment->enrolled_by_user_id === null) {
@@ -537,9 +563,13 @@ class BiometricRegistrationController extends Controller
             : null;
         $remarks = $provision['requires_local_scan']
             ? 'Profile provisioned; scan needed'
-            : ($provision['templates_transferred'] > 0
-                ? "Transferred ({$provision['templates_transferred']} template synced)"
-                : 'Transferred to office');
+            : ($provision['templates_transferred'] > 0 && $credentialsTransferred
+                ? "Transferred ({$provision['templates_transferred']} template + credentials synced)"
+                : ($credentialsTransferred
+                    ? 'Transferred (password/card credentials synced)'
+                    : ($provision['templates_transferred'] > 0
+                        ? "Transferred ({$provision['templates_transferred']} template synced)"
+                        : 'Transferred to office')));
 
         $transferLog = BiometricTransferLog::query()->create([
             'employee_control_no' => $controlNo,
@@ -560,6 +590,7 @@ class BiometricRegistrationController extends Controller
         return response()->json([
             'message' => $remarks,
             'templates_transferred' => $provision['templates_transferred'],
+            'credentials_transferred' => $credentialsTransferred,
             'requires_local_scan' => $provision['requires_local_scan'],
             'transfer_log_id' => $transferLog->id,
             'command_id' => $transferLog->id,
@@ -801,6 +832,7 @@ class BiometricRegistrationController extends Controller
             $dev = BiometricDevice::query()->where('serial_number', $enrollment->enrollment_device_sn)->first();
             if ($dev && $dev->communication_mode === 'LAN_POLL' && ! empty($dev->ip_address)) {
                 $this->lanTemplateService->pullTemplatesFromDevice($dev, $controlNo);
+                $enrollment->refresh();
             }
         }
 
@@ -808,7 +840,8 @@ class BiometricRegistrationController extends Controller
             ->where('employee_control_no', $controlNo)
             ->exists();
 
-        $hasLogs = $hasTemplate || AttendanceLog::query()
+        $hasCredentials = $enrollment->hasAuthCredentials();
+        $hasLogs = $hasTemplate || $hasCredentials || AttendanceLog::query()
             ->where('employee_control_no', $controlNo)
             ->orWhere('biometric_pin', $controlNo)
             ->exists();
@@ -825,7 +858,11 @@ class BiometricRegistrationController extends Controller
             $controlNo,
             (string) ($enrollment->employee_name ?: 'EMP '.$controlNo),
             BiometricTransferLog::STATUS_SUCCESS,
-            'Enrollment confirmed via punch log',
+            $hasTemplate
+                ? 'Enrollment confirmed via stored biometric template'
+                : ($hasCredentials
+                    ? 'Enrollment confirmed via stored password/card credentials'
+                    : 'Enrollment confirmed via punch log'),
             $enrollment->enrollment_device_sn ? (string) $enrollment->enrollment_device_sn : null,
             null,
             null,

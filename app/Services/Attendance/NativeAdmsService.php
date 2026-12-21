@@ -201,6 +201,7 @@ class NativeAdmsService
                 $isSuccess = $ack['return'] === 0;
                 $command->update([
                     'status' => $isSuccess ? BiometricDeviceCommand::STATUS_SUCCESS : BiometricDeviceCommand::STATUS_FAILED,
+                    'command_payload' => $this->scrubCommandPayload((string) $command->command_type, (string) $command->command_payload),
                     'return_code' => $ack['return'],
                     'response_payload' => substr($ack['raw'], 0, 1000),
                     'executed_at' => now(),
@@ -308,7 +309,9 @@ class NativeAdmsService
                 : ($fallbackName !== '' ? $fallbackName : 'EMP '.$canonicalControlNo);
 
             if (in_array($recordType, ['USER', 'USERINFO'], true)) {
-                $this->upsertUserEnrollmentFromPush($canonicalControlNo, $fullName, $serialNumber, false);
+                $passwd = array_key_exists('PASSWD', $fields) ? $fields['PASSWD'] : null;
+                $card = array_key_exists('CARD', $fields) ? $fields['CARD'] : null;
+                $this->upsertUserEnrollmentFromPush($canonicalControlNo, $fullName, $serialNumber, false, $passwd, $card);
 
                 continue;
             }
@@ -458,28 +461,40 @@ class NativeAdmsService
     }
 
     /**
-     * Upsert employee enrollment status when terminal reports USER or biometric template upload.
+     * Upsert employee enrollment status and terminal credentials when device reports USER or template upload.
      */
     private function upsertUserEnrollmentFromPush(
         string $controlNo,
         string $fullName,
         string $serialNumber,
-        bool $hasBiometricTemplate
+        bool $hasBiometricTemplate,
+        ?string $devicePassword = null,
+        ?string $cardNumber = null
     ): void {
+        $cleanPassword = ($devicePassword !== null && trim($devicePassword) !== '')
+            ? trim($devicePassword)
+            : null;
+        $cleanCard = ($cardNumber !== null && trim($cardNumber) !== '' && trim($cardNumber) !== '0')
+            ? trim($cardNumber)
+            : null;
+
         try {
             $enrollment = BiometricEnrollment::query()
                 ->where('employee_control_no', $controlNo)
                 ->first();
 
             if (! $enrollment) {
+                $isRegistered = $hasBiometricTemplate || $cleanPassword !== null || $cleanCard !== null;
                 $enrollment = new BiometricEnrollment([
                     'employee_control_no' => $controlNo,
                     'employee_name' => $fullName,
-                    'status' => $hasBiometricTemplate
+                    'device_password' => $cleanPassword,
+                    'card_number' => $cleanCard,
+                    'status' => $isRegistered
                         ? BiometricEnrollment::STATUS_REGISTERED
                         : BiometricEnrollment::STATUS_PENDING_ENROLLMENT,
                     'enrollment_device_sn' => $serialNumber,
-                    'enrolled_at' => $hasBiometricTemplate ? now() : null,
+                    'enrolled_at' => $isRegistered ? now() : null,
                     'synced_devices' => [$serialNumber],
                 ]);
                 $enrollment->save();
@@ -491,7 +506,15 @@ class NativeAdmsService
                 $enrollment->employee_name = $fullName;
             }
 
-            if ($hasBiometricTemplate) {
+            if ($cleanPassword !== null) {
+                $enrollment->device_password = $cleanPassword;
+            }
+
+            if ($cleanCard !== null) {
+                $enrollment->card_number = $cleanCard;
+            }
+
+            if ($hasBiometricTemplate || $cleanPassword !== null || $cleanCard !== null || $enrollment->hasAuthCredentials()) {
                 $enrollment->status = BiometricEnrollment::STATUS_REGISTERED;
                 $enrollment->enrolled_at = $enrollment->enrolled_at ?? now();
                 $enrollment->enrollment_device_sn = $enrollment->enrollment_device_sn ?: $serialNumber;
@@ -509,6 +532,18 @@ class NativeAdmsService
                 'error' => $e->getMessage(),
             ]);
         }
+    }
+
+    /**
+     * Mask plaintext device passwords in completed ADMS USERINFO command payloads.
+     */
+    private function scrubCommandPayload(string $commandType, string $payload): string
+    {
+        if ($commandType !== BiometricDeviceCommand::CMD_DATA_USER) {
+            return $payload;
+        }
+
+        return (string) preg_replace('/(\bPasswd=)[^\t\r\n]+/i', '$1***', $payload);
     }
 
     /**

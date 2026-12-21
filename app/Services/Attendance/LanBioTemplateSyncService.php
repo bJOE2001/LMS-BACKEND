@@ -23,6 +23,7 @@ class LanBioTemplateSyncService
      *     success: bool,
      *     users_read: int,
      *     templates_saved: int,
+     *     credentials_saved: int,
      *     message: string
      * }
      */
@@ -36,6 +37,7 @@ class LanBioTemplateSyncService
                 'success' => false,
                 'users_read' => 0,
                 'templates_saved' => 0,
+                'credentials_saved' => 0,
                 'message' => "Device '{$device->device_name}' has no IP address configured.",
             ];
         }
@@ -48,6 +50,7 @@ class LanBioTemplateSyncService
                 'success' => false,
                 'users_read' => 0,
                 'templates_saved' => 0,
+                'credentials_saved' => 0,
                 'message' => "Device '{$device->device_name}' is busy with another socket operation.",
             ];
         }
@@ -67,6 +70,7 @@ class LanBioTemplateSyncService
                     'success' => false,
                     'users_read' => 0,
                     'templates_saved' => 0,
+                    'credentials_saved' => 0,
                     'message' => "Unable to connect to '{$device->device_name}' ({$device->ip_address}:{$device->port}).",
                 ];
             }
@@ -80,11 +84,50 @@ class LanBioTemplateSyncService
 
             $communicationMode = $device->getTemplateCommunicationMode();
             $uidToUser = [];
+            $resolvedEmployees = [];
+            $normalizedFilter = $onlyControlNo !== null ? ltrim(trim($onlyControlNo), '0') : null;
+            $credentialsSaved = 0;
+
             foreach ($users as $u) {
                 $uidToUser[$u['uid']] = $u;
+
+                $rawPin = trim((string) ($u['pin'] ?? ''));
+                if ($rawPin === '') {
+                    continue;
+                }
+
+                if (! array_key_exists($rawPin, $resolvedEmployees)) {
+                    $resolvedEmployees[$rawPin] = HrisEmployee::findByControlNo($rawPin, true);
+                }
+
+                $emp = $resolvedEmployees[$rawPin];
+                $canonicalControlNo = $emp?->control_no ? (string) $emp->control_no : $rawPin;
+
+                if (! $this->matchesControlNoFilter($canonicalControlNo, $rawPin, $onlyControlNo, $normalizedFilter)) {
+                    continue;
+                }
+
+                $cleanPassword = trim((string) ($u['password'] ?? ''));
+                $cleanPassword = $cleanPassword !== '' ? $cleanPassword : null;
+                $rawCard = (int) ($u['card'] ?? 0);
+                $cleanCard = $rawCard > 0 ? (string) $rawCard : null;
+
+                if ($cleanPassword !== null || $cleanCard !== null) {
+                    $fullName = $emp
+                        ? trim(($emp->firstname ?? '').' '.($emp->middlename ? $emp->middlename[0].'. ' : '').($emp->surname ?? ''))
+                        : ($u['name'] !== '' ? $u['name'] : 'EMP '.$canonicalControlNo);
+
+                    $this->markEmployeeRegisteredOnDevice(
+                        $canonicalControlNo,
+                        $fullName,
+                        $device->serial_number,
+                        $cleanPassword,
+                        $cleanCard
+                    );
+                    $credentialsSaved++;
+                }
             }
 
-            $normalizedFilter = $onlyControlNo !== null ? ltrim(trim($onlyControlNo), '0') : null;
             $savedCount = 0;
 
             foreach ($rawTemplates as $tpl) {
@@ -98,18 +141,15 @@ class LanBioTemplateSyncService
                     continue;
                 }
 
-                $emp = HrisEmployee::findByControlNo($rawPin, true);
+                if (! array_key_exists($rawPin, $resolvedEmployees)) {
+                    $resolvedEmployees[$rawPin] = HrisEmployee::findByControlNo($rawPin, true);
+                }
+
+                $emp = $resolvedEmployees[$rawPin];
                 $canonicalControlNo = $emp?->control_no ? (string) $emp->control_no : $rawPin;
 
-                if ($onlyControlNo !== null) {
-                    $matchesExact = $canonicalControlNo === trim($onlyControlNo) || $rawPin === trim($onlyControlNo);
-                    $matchesNormalized = $normalizedFilter !== '' && (
-                        ltrim($canonicalControlNo, '0') === $normalizedFilter
-                        || ltrim($rawPin, '0') === $normalizedFilter
-                    );
-                    if (! $matchesExact && ! $matchesNormalized) {
-                        continue;
-                    }
+                if (! $this->matchesControlNoFilter($canonicalControlNo, $rawPin, $onlyControlNo, $normalizedFilter)) {
+                    continue;
                 }
 
                 $port = $device->port ?: 4370;
@@ -152,11 +192,18 @@ class LanBioTemplateSyncService
                 // Ignore non-critical device counter update failure
             }
 
+            $message = $savedCount === 0 && $credentialsSaved > 0
+                ? "Pulled credentials for {$credentialsSaved} user(s) from '{$device->device_name}'."
+                : ($credentialsSaved > 0
+                    ? "Pulled {$savedCount} {$communicationMode} fingerprint template(s) and credentials for {$credentialsSaved} user(s) from '{$device->device_name}'."
+                    : "Pulled {$savedCount} {$communicationMode} fingerprint template(s) from '{$device->device_name}'.");
+
             return [
                 'success' => true,
                 'users_read' => count($users),
                 'templates_saved' => $savedCount,
-                'message' => "Pulled {$savedCount} {$communicationMode} fingerprint template(s) from '{$device->device_name}'.",
+                'credentials_saved' => $credentialsSaved,
+                'message' => $message,
             ];
         } catch (Throwable $e) {
             if ($ownsConnection && isset($zk)) {
@@ -170,6 +217,7 @@ class LanBioTemplateSyncService
                 'success' => false,
                 'users_read' => 0,
                 'templates_saved' => 0,
+                'credentials_saved' => 0,
                 'message' => 'Failed pulling templates from terminal: '.$e->getMessage(),
             ];
         } finally {
@@ -184,6 +232,7 @@ class LanBioTemplateSyncService
      *     success: bool,
      *     user_pushed: bool,
      *     templates_pushed: int,
+     *     credentials_pushed: bool,
      *     message: string
      * }
      */
@@ -199,6 +248,7 @@ class LanBioTemplateSyncService
                 'success' => false,
                 'user_pushed' => false,
                 'templates_pushed' => 0,
+                'credentials_pushed' => false,
                 'message' => "Target terminal '{$device->device_name}' has no IP address configured.",
             ];
         }
@@ -211,6 +261,7 @@ class LanBioTemplateSyncService
                 'success' => false,
                 'user_pushed' => false,
                 'templates_pushed' => 0,
+                'credentials_pushed' => false,
                 'message' => "Target terminal '{$device->device_name}' is busy with another socket operation.",
             ];
         }
@@ -230,14 +281,30 @@ class LanBioTemplateSyncService
                     'success' => false,
                     'user_pushed' => false,
                     'templates_pushed' => 0,
+                    'credentials_pushed' => false,
                     'message' => "Unable to connect to '{$device->device_name}' ({$device->ip_address}:{$device->port}).",
                 ];
             }
 
             $existingUsers = $zk->getUsers();
             $uid = $this->resolveOrAllocateUid($existingUsers, $controlNo);
+            $existingUser = $this->findUserByControlNo($existingUsers, $controlNo);
 
-            $userOk = $zk->setUser($uid, $controlNo, $fullName, 0, '', 0);
+            $enrollment = $this->findEnrollmentForControlNo($controlNo);
+            $storedPassword = trim((string) ($enrollment?->device_password ?? ''));
+            $storedCard = trim((string) ($enrollment?->card_number ?? ''));
+            $storedCardInt = ($storedCard !== '' && ctype_digit($storedCard) && (float) $storedCard <= 4294967295)
+                ? (int) $storedCard
+                : 0;
+
+            $passwordToPush = $storedPassword !== ''
+                ? $storedPassword
+                : trim((string) ($existingUser['password'] ?? ''));
+            $cardToPush = $storedCardInt > 0
+                ? $storedCardInt
+                : max(0, (int) ($existingUser['card'] ?? 0));
+
+            $userOk = $zk->setUser($uid, $controlNo, $fullName, 0, $passwordToPush, $cardToPush);
             if (! $userOk) {
                 if ($ownsConnection) {
                     $zk->disconnect();
@@ -247,10 +314,12 @@ class LanBioTemplateSyncService
                     'success' => false,
                     'user_pushed' => false,
                     'templates_pushed' => 0,
+                    'credentials_pushed' => false,
                     'message' => "Terminal '{$device->device_name}' rejected user profile write for PIN {$controlNo}.",
                 ];
             }
 
+            $credentialsPushed = $storedPassword !== '' || $storedCardInt > 0;
             $templatesPushed = 0;
             if ($includeTemplates) {
                 $communicationMode = $device->getTemplateCommunicationMode();
@@ -277,13 +346,20 @@ class LanBioTemplateSyncService
                 $zk->disconnect();
             }
 
+            $message = $templatesPushed > 0 && $credentialsPushed
+                ? "Pushed user profile, credentials, and {$templatesPushed} LAN fingerprint template(s) to '{$device->device_name}'."
+                : ($templatesPushed > 0
+                    ? "Pushed user profile and {$templatesPushed} LAN fingerprint template(s) to '{$device->device_name}'."
+                    : ($credentialsPushed
+                        ? "Pushed user profile and credentials (PIN {$controlNo}) to '{$device->device_name}'."
+                        : "Pushed user profile (PIN {$controlNo}) to '{$device->device_name}'."));
+
             return [
                 'success' => true,
                 'user_pushed' => true,
                 'templates_pushed' => $templatesPushed,
-                'message' => $templatesPushed > 0
-                    ? "Pushed user profile and {$templatesPushed} LAN fingerprint template(s) to '{$device->device_name}'."
-                    : "Pushed user profile (PIN {$controlNo}) to '{$device->device_name}'.",
+                'credentials_pushed' => $credentialsPushed,
+                'message' => $message,
             ];
         } catch (Throwable $e) {
             if ($ownsConnection && isset($zk)) {
@@ -298,6 +374,7 @@ class LanBioTemplateSyncService
                 'success' => false,
                 'user_pushed' => false,
                 'templates_pushed' => 0,
+                'credentials_pushed' => false,
                 'message' => 'Failed pushing biometrics to terminal: '.$e->getMessage(),
             ];
         } finally {
@@ -386,8 +463,68 @@ class LanBioTemplateSyncService
         return $uid;
     }
 
-    private function markEmployeeRegisteredOnDevice(string $controlNo, string $fullName, string $serialNumber): void
+    private function matchesControlNoFilter(
+        string $canonicalControlNo,
+        string $rawPin,
+        ?string $onlyControlNo,
+        ?string $normalizedFilter
+    ): bool {
+        if ($onlyControlNo === null) {
+            return true;
+        }
+
+        $target = trim($onlyControlNo);
+        if ($canonicalControlNo === $target || $rawPin === $target) {
+            return true;
+        }
+
+        return $normalizedFilter !== null && $normalizedFilter !== '' && (
+            ltrim($canonicalControlNo, '0') === $normalizedFilter
+            || ltrim($rawPin, '0') === $normalizedFilter
+        );
+    }
+
+    /**
+     * @param  array<int, array{uid: int, pin: string, name: string, privilege: int, password: string, card: int}>  $existingUsers
+     * @return array{uid: int, pin: string, name: string, privilege: int, password: string, card: int}|null
+     */
+    private function findUserByControlNo(array $existingUsers, string $controlNo): ?array
     {
+        $target = trim($controlNo);
+        $normalizedTarget = ltrim($target, '0');
+
+        foreach ($existingUsers as $u) {
+            $candidate = trim((string) ($u['pin'] ?? ''));
+            if ($candidate === $target || ($normalizedTarget !== '' && ltrim($candidate, '0') === $normalizedTarget)) {
+                return $u;
+            }
+        }
+
+        return null;
+    }
+
+    private function findEnrollmentForControlNo(string $controlNo): ?BiometricEnrollment
+    {
+        $target = trim($controlNo);
+        $normalizedTarget = ltrim($target, '0');
+
+        return BiometricEnrollment::query()
+            ->where(function ($query) use ($target, $normalizedTarget): void {
+                $query->where('employee_control_no', $target);
+                if ($normalizedTarget !== '' && $normalizedTarget !== $target) {
+                    $query->orWhere('employee_control_no', $normalizedTarget);
+                }
+            })
+            ->first();
+    }
+
+    private function markEmployeeRegisteredOnDevice(
+        string $controlNo,
+        string $fullName,
+        string $serialNumber,
+        ?string $devicePassword = null,
+        ?string $cardNumber = null
+    ): void {
         $enrollment = BiometricEnrollment::query()
             ->where('employee_control_no', $controlNo)
             ->first();
@@ -396,6 +533,8 @@ class LanBioTemplateSyncService
             BiometricEnrollment::query()->create([
                 'employee_control_no' => $controlNo,
                 'employee_name' => $fullName,
+                'device_password' => $devicePassword,
+                'card_number' => $cardNumber,
                 'status' => BiometricEnrollment::STATUS_REGISTERED,
                 'enrollment_device_sn' => $serialNumber,
                 'enrolled_at' => now(),
@@ -403,6 +542,13 @@ class LanBioTemplateSyncService
             ]);
 
             return;
+        }
+
+        if ($devicePassword !== null) {
+            $enrollment->device_password = $devicePassword;
+        }
+        if ($cardNumber !== null) {
+            $enrollment->card_number = $cardNumber;
         }
 
         $enrollment->status = BiometricEnrollment::STATUS_REGISTERED;

@@ -69,8 +69,10 @@ class BiometricDeviceCommand extends Model
             $cleanName = 'EMP '.$controlNo;
         }
         $cleanName = substr($cleanName, 0, 24);
+        $cleanPassword = str_replace(["\r", "\n", "\t"], '', trim($password));
+        $cleanCard = str_replace(["\r", "\n", "\t"], '', trim($card));
 
-        return "DATA UPDATE USERINFO PIN={$controlNo}\tName={$cleanName}\tPri={$privilege}\tPasswd={$password}\tCard={$card}\tGrp=1\tTZ=0000000100000000";
+        return "DATA UPDATE USERINFO PIN={$controlNo}\tName={$cleanName}\tPri={$privilege}\tPasswd={$cleanPassword}\tCard={$cleanCard}\tGrp=1\tTZ=0000000100000000";
     }
 
     /**
