@@ -17,6 +17,7 @@ use App\Models\LeaveBalance;
 use App\Models\LeaveBalanceAccrualHistory;
 use App\Models\LeaveRestoration;
 use App\Models\LeaveType;
+use App\Services\FutureYearResettableLeaveService;
 use App\Services\HrAccessControlService;
 use App\Services\RecycleBinService;
 use App\Services\WorkScheduleService;
@@ -1129,6 +1130,9 @@ class EmployeeController extends Controller
 
                     $creditsAdded = $this->roundLedgerValue($entry->credits_added);
                     $source = strtoupper(trim((string) ($entry->source ?? '')));
+                    if (str_starts_with($source, 'DEFERRED_APP_')) {
+                        continue;
+                    }
                     if ($creditsAdded === 0.0 && ! str_starts_with($source, 'AUTOMATED') && ! str_starts_with($source, 'YEARLY_RESET')) {
                         continue;
                     }
@@ -1517,13 +1521,27 @@ class EmployeeController extends Controller
                 'by_application_id' => [],
                 'total' => 0.0,
             ];
+            $deferredByApplicationId = app(FutureYearResettableLeaveService::class)
+                ->getDeferredByApplicationIds($approvedApplications->pluck('id')->map(static fn ($id): int => (int) $id)->all());
+
+            $applicationsForInferredForcedLeave = $approvedApplications->filter(function (LeaveApplication $app) use ($deferredByApplicationId): bool {
+                $rows = $deferredByApplicationId[(int) $app->id] ?? [];
+                foreach ($rows as $row) {
+                    if ($row->status === \App\Models\LeaveDeferredDeduction::STATUS_PENDING && ! $row->is_linked_vacation) {
+                        return false;
+                    }
+                }
+
+                return true;
+            });
+
             if (is_int($forcedLeaveTypeId) && $forcedLeaveTypeId > 0) {
                 $forcedBalanceKey = $balanceKeyByTypeId[$forcedLeaveTypeId]
                     ?? $this->resolveLedgerRunningBalanceKey('other', $forcedLeaveTypeId, true);
 
                 if (is_string($forcedBalanceKey) && $forcedBalanceKey !== '' && array_key_exists($forcedBalanceKey, $runningBalances)) {
                     $inferredForcedLeaveDeductions = $this->resolveLedgerInferredForcedLeaveDeductions(
-                        $approvedApplications,
+                        $applicationsForInferredForcedLeave,
                         $forcedLeaveTypeId,
                         $this->roundLedgerValue($runningBalances[$forcedBalanceKey])
                     );
@@ -1539,6 +1557,16 @@ class EmployeeController extends Controller
 
             foreach ($approvedApplications as $application) {
                 $applicationId = (int) $application->id;
+                $deferredRowsForApp = $deferredByApplicationId[$applicationId] ?? [];
+                $pendingDeferredPrimaryDays = 0.0;
+                $appliedDeferredDate = null;
+                foreach ($deferredRowsForApp as $deferredRow) {
+                    if ($deferredRow->status === \App\Models\LeaveDeferredDeduction::STATUS_PENDING && ! $deferredRow->is_linked_vacation) {
+                        $pendingDeferredPrimaryDays = round($pendingDeferredPrimaryDays + (float) $deferredRow->days, 3);
+                    } elseif ($deferredRow->status === \App\Models\LeaveDeferredDeduction::STATUS_APPLIED && ! $deferredRow->is_linked_vacation && $deferredRow->applied_at) {
+                        $appliedDeferredDate = $deferredRow->applied_at->toDateString();
+                    }
+                }
                 $isCancelledApp = $application->status === LeaveApplication::STATUS_CANCELLED;
                 $cancelUpdateRequest = $isCancelledApp && $application->relationLoaded('updateRequests')
                     ? $application->updateRequests->first(function (LeaveApplicationUpdateRequest $req): bool {
@@ -1624,6 +1652,14 @@ class EmployeeController extends Controller
 
                 $totalDays = round((float) ($application->total_days ?? 0), 2);
                 $deductibleDays = round((float) ($application->deductible_days ?? $totalDays), 3);
+                if ($pendingDeferredPrimaryDays > 0.0) {
+                    $remainingImmediateDays = round(max($deductibleDays - $pendingDeferredPrimaryDays, 0.0), 3);
+                    if ($remainingImmediateDays <= 0.0) {
+                        continue;
+                    }
+                    $deductibleDays = $remainingImmediateDays;
+                    $totalDays = $remainingImmediateDays;
+                }
                 if ($isCancelledApp && $deductibleDays <= 0.0) {
                     $payload = is_array($cancelUpdateRequest?->requested_payload) ? $cancelUpdateRequest->requested_payload : [];
                     $deductibleDays = round((float) ($payload['deductible_days'] ?? $payload['total_days'] ?? $application->total_days ?? 0.0), 3);
@@ -1795,15 +1831,18 @@ class EmployeeController extends Controller
                             ?? $transactionDate
                         );
                     } else {
-                        $transactionDate = $application->hr_approved_at?->toDateString()
+                        $transactionDate = $appliedDeferredDate
+                            ?? $application->hr_approved_at?->toDateString()
                             ?? $firstApprovalLog?->created_at?->toDateString()
                             ?? $application->created_at?->toDateString();
-                        $transactionTimestamp = (string) (
-                            $application->hr_approved_at?->toIso8601String()
-                            ?? $firstApprovalLog?->created_at?->toIso8601String()
-                            ?? $application->created_at?->toIso8601String()
-                            ?? $transactionDate
-                        );
+                        $transactionTimestamp = $appliedDeferredDate !== null
+                            ? ($appliedDeferredDate.'T00:05:00+08:00')
+                            : (string) (
+                                $application->hr_approved_at?->toIso8601String()
+                                ?? $firstApprovalLog?->created_at?->toIso8601String()
+                                ?? $application->created_at?->toIso8601String()
+                                ?? $transactionDate
+                            );
                     }
                     if ($transactionDate === null) {
                         continue;
