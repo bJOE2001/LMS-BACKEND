@@ -1256,8 +1256,13 @@ class EmployeeController extends Controller
 
                 $particulars = trim((string) ($restoration->particulars ?: $restoration->restoration_reason_details ?: 'Special Leave Benefit'));
 
+                $transactionType = $this->normalizeRestorationTransactionType($restoration->transaction_type ?? null);
+                $isDeduction = $transactionType === LeaveRestoration::TYPE_DEDUCT;
+                $category = $isDeduction ? 'deduction_with_pay' : 'earned';
+                $balanceDelta = $this->resolveRestorationSignedDelta($transactionType, $restoredDays);
+
                 $actionTaken = sprintf(
-                    'Restore Leave (%s)',
+                    $isDeduction ? 'Deduct Leave (%s)' : 'Restore Leave (%s)',
                     $restoration->created_at?->format('F j, Y') ?? $restorationDate
                 );
 
@@ -1273,6 +1278,7 @@ class EmployeeController extends Controller
                     'row_id' => 'restoration-'.(int) $restoration->id,
                     'merge_key' => 'restoration-'.(int) $restoration->id,
                     'restoration_id' => (int) $restoration->id,
+                    'transaction_type' => $transactionType,
                     'target_leave_type_id' => $typeId,
                     'type_key' => $displayTypeKey,
                     'balance_key' => $displayBalanceKey,
@@ -1286,9 +1292,9 @@ class EmployeeController extends Controller
                     'inclusive_end_date' => $restoration->end_date?->toDateString(),
                     'inclusive_dates' => $restoredDates,
                     'selected_dates' => $restoredDates,
-                    'category' => 'earned',
+                    'category' => $category,
                     'amount' => $restoredDays,
-                    'balance_delta' => $restoredDays,
+                    'balance_delta' => $balanceDelta,
                     'restored_days' => $restoredDays,
                     'remarks' => $restoration->remarks,
                 ];
@@ -1300,6 +1306,7 @@ class EmployeeController extends Controller
                             'row_id' => 'restoration-fl-linked-'.(int) $restoration->id,
                             'merge_key' => 'restoration-'.(int) $restoration->id,
                             'restoration_id' => (int) $restoration->id,
+                            'transaction_type' => $transactionType,
                             'target_leave_type_id' => $typeId,
                             'type_key' => 'other',
                             'balance_key' => $forcedBalanceKey,
@@ -1313,9 +1320,9 @@ class EmployeeController extends Controller
                             'inclusive_end_date' => $restoration->end_date?->toDateString(),
                             'inclusive_dates' => $restoredDates,
                             'selected_dates' => $restoredDates,
-                            'category' => 'earned',
+                            'category' => $category,
                             'amount' => $restoredDays,
-                            'balance_delta' => $restoredDays,
+                            'balance_delta' => $balanceDelta,
                             'suppress_display' => true,
                         ];
                     }
@@ -2305,6 +2312,7 @@ class EmployeeController extends Controller
                     'accrual_ids' => [],
                     'late_deduction_id' => $transaction['late_deduction_id'] ?? null,
                     'restoration_id' => $transaction['restoration_id'] ?? null,
+                    'transaction_type' => $transaction['transaction_type'] ?? null,
                     'target_leave' => $transaction['target_leave'] ?? null,
                     'target_leave_type_id' => $transaction['target_leave_type_id'] ?? null,
                     'days_late' => $transaction['days_late'] ?? null,
@@ -2341,6 +2349,9 @@ class EmployeeController extends Controller
             if (! empty($transaction['restoration_id'])) {
                 if (empty($ledgerRows[$rowIndex]['restoration_id'])) {
                     $ledgerRows[$rowIndex]['restoration_id'] = $transaction['restoration_id'];
+                }
+                if (empty($ledgerRows[$rowIndex]['transaction_type']) && ! empty($transaction['transaction_type'])) {
+                    $ledgerRows[$rowIndex]['transaction_type'] = $transaction['transaction_type'];
                 }
                 if (empty($ledgerRows[$rowIndex]['restored_days'])) {
                     $ledgerRows[$rowIndex]['restored_days'] = $transaction['restored_days'] ?? $transaction['amount'] ?? null;
@@ -5425,7 +5436,7 @@ class EmployeeController extends Controller
     }
 
     /**
-     * Restore leave credits for an employee (HR only).
+     * Restore or deduct leave credits for an employee (HR only).
      */
     public function restoreLeaveCredits(Request $request, string $controlNo): JsonResponse
     {
@@ -5441,6 +5452,7 @@ class EmployeeController extends Controller
 
         $validated = $request->validate([
             'target_leave_type_id' => ['required', 'integer', 'exists:tblLeaveTypes,id'],
+            'transaction_type' => ['nullable', 'string', 'in:restore,deduct'],
             'particulars' => ['nullable', 'string', 'max:255'],
             'restoration_reason_details' => ['nullable', 'string', 'max:255'],
             'selected_dates' => ['nullable', 'array'],
@@ -5466,26 +5478,82 @@ class EmployeeController extends Controller
         $endDate = $validated['end_date'] ?? ($selectedDates[count($selectedDates) - 1] ?? $startDate);
 
         if (! $startDate) {
-            return response()->json(['message' => 'Please select at least one restoration date.'], 422);
+            return response()->json(['message' => 'Please select at least one date.'], 422);
         }
 
-        $controlNoCandidates = $this->buildLedgerControlNoCandidates($controlNo, $employee);
+        $transactionType = $this->normalizeRestorationTransactionType($validated['transaction_type'] ?? null);
+        $isDeduction = $transactionType === LeaveRestoration::TYPE_DEDUCT;
+        $targetTypeId = (int) $validated['target_leave_type_id'];
+        $restoredAmount = round((float) $validated['restored_days'], 3);
+        $signedDelta = $this->resolveRestorationSignedDelta($transactionType, $restoredAmount);
 
-        $restoration = DB::transaction(function () use ($controlNo, $validated, $hr, $controlNoCandidates, $employee, $startDate, $endDate, $selectedDates, $particularsText): LeaveRestoration {
+        $controlNoCandidates = $this->buildLedgerControlNoCandidates($controlNo, $employee);
+        $trackedTypeIdsByKey = $this->resolveLedgerTrackedLeaveTypeIds();
+        $forcedLeaveTypeId = $trackedTypeIdsByKey['forced'] ?? null;
+        $vacationLeaveTypeId = $trackedTypeIdsByKey['vacation'] ?? null;
+        $isForcedLeave = LeaveType::isForcedLeaveType(null, $targetTypeId)
+            || (is_int($forcedLeaveTypeId) && $forcedLeaveTypeId > 0 && $targetTypeId === $forcedLeaveTypeId);
+
+        if ($isDeduction) {
+            $targetBalance = LeaveBalance::query()
+                ->whereIn('employee_control_no', $controlNoCandidates)
+                ->where('leave_type_id', $targetTypeId)
+                ->first();
+            $currentTargetBalance = $targetBalance ? round((float) $targetBalance->balance, 3) : 0.0;
+
+            if ($currentTargetBalance < $restoredAmount) {
+                $targetTypeName = LeaveType::find($targetTypeId)?->name ?? 'leave';
+
+                return response()->json([
+                    'message' => "Cannot proceed. Insufficient {$targetTypeName} balance. Current balance is {$currentTargetBalance} but deduction requires {$restoredAmount}.",
+                ], 422);
+            }
+
+            if ($isForcedLeave && is_int($vacationLeaveTypeId) && $vacationLeaveTypeId > 0 && $vacationLeaveTypeId !== $targetTypeId) {
+                $vlBalance = LeaveBalance::query()
+                    ->whereIn('employee_control_no', $controlNoCandidates)
+                    ->where('leave_type_id', $vacationLeaveTypeId)
+                    ->first();
+                $currentVlBalance = $vlBalance ? round((float) $vlBalance->balance, 3) : 0.0;
+
+                if ($currentVlBalance < $restoredAmount) {
+                    return response()->json([
+                        'message' => "Cannot proceed. Insufficient Vacation Leave balance for linked Forced Leave deduction. Current balance is {$currentVlBalance} but deduction requires {$restoredAmount}.",
+                    ], 422);
+                }
+            }
+        }
+
+        $restoration = DB::transaction(function () use (
+            $controlNo,
+            $validated,
+            $hr,
+            $controlNoCandidates,
+            $employee,
+            $startDate,
+            $endDate,
+            $selectedDates,
+            $particularsText,
+            $transactionType,
+            $targetTypeId,
+            $restoredAmount,
+            $signedDelta,
+            $isForcedLeave,
+            $vacationLeaveTypeId
+        ): LeaveRestoration {
             $restorationRecord = LeaveRestoration::create([
                 'employee_control_no' => (string) $controlNo,
-                'target_leave_type_id' => (int) $validated['target_leave_type_id'],
+                'target_leave_type_id' => $targetTypeId,
+                'transaction_type' => $transactionType,
                 'particulars' => $particularsText,
                 'start_date' => $startDate,
                 'end_date' => $endDate,
                 'selected_dates' => $selectedDates !== [] ? $selectedDates : null,
-                'restored_days' => (float) $validated['restored_days'],
+                'restored_days' => $restoredAmount,
                 'restored_by_hr_id' => (int) $hr->id,
                 'remarks' => isset($validated['remarks']) && trim((string) $validated['remarks']) !== '' ? trim((string) $validated['remarks']) : null,
             ]);
 
-            // Add restored credits to employee's target LeaveBalance
-            $targetTypeId = (int) $validated['target_leave_type_id'];
             $restorationYear = (int) (Carbon::parse($startDate)->year ?? now()->year);
             $leaveBalance = LeaveBalance::query()
                 ->whereIn('employee_control_no', $controlNoCandidates)
@@ -5502,48 +5570,43 @@ class EmployeeController extends Controller
                 ]);
             }
 
-            $restoredAmount = (float) $validated['restored_days'];
-            $leaveBalance->increment('balance', $restoredAmount);
+            $leaveBalance->balance = round((float) $leaveBalance->balance + $signedDelta, 3);
+            $leaveBalance->save();
 
-            // If target is Forced Leave, also restore Vacation Leave balance
-            $trackedTypeIdsByKey = $this->resolveLedgerTrackedLeaveTypeIds();
-            $forcedLeaveTypeId = $trackedTypeIdsByKey['forced'] ?? null;
-            $isForcedLeave = LeaveType::isForcedLeaveType(null, $targetTypeId)
-                || (is_int($forcedLeaveTypeId) && $forcedLeaveTypeId > 0 && $targetTypeId === $forcedLeaveTypeId);
+            // If target is Forced Leave, also adjust Vacation Leave balance
+            if ($isForcedLeave && is_int($vacationLeaveTypeId) && $vacationLeaveTypeId > 0 && $vacationLeaveTypeId !== $targetTypeId) {
+                $vlBalance = LeaveBalance::query()
+                    ->whereIn('employee_control_no', $controlNoCandidates)
+                    ->where('leave_type_id', $vacationLeaveTypeId)
+                    ->first();
 
-            if ($isForcedLeave) {
-                $vacationLeaveTypeId = $trackedTypeIdsByKey['vacation'] ?? null;
-                if (is_int($vacationLeaveTypeId) && $vacationLeaveTypeId > 0 && $vacationLeaveTypeId !== $targetTypeId) {
-                    $vlBalance = LeaveBalance::query()
-                        ->whereIn('employee_control_no', $controlNoCandidates)
-                        ->where('leave_type_id', $vacationLeaveTypeId)
-                        ->first();
-
-                    if (! $vlBalance) {
-                        $vlBalance = LeaveBalance::create([
-                            'employee_control_no' => (string) $controlNo,
-                            'employee_name' => $employee->full_name ?? ($employee->firstname.' '.$employee->surname),
-                            'leave_type_id' => $vacationLeaveTypeId,
-                            'year' => $restorationYear,
-                            'balance' => 0,
-                        ]);
-                    }
-
-                    $vlBalance->increment('balance', $restoredAmount);
+                if (! $vlBalance) {
+                    $vlBalance = LeaveBalance::create([
+                        'employee_control_no' => (string) $controlNo,
+                        'employee_name' => $employee->full_name ?? ($employee->firstname.' '.$employee->surname),
+                        'leave_type_id' => $vacationLeaveTypeId,
+                        'year' => $restorationYear,
+                        'balance' => 0,
+                    ]);
                 }
+
+                $vlBalance->balance = round((float) $vlBalance->balance + $signedDelta, 3);
+                $vlBalance->save();
             }
 
             return $restorationRecord;
         });
 
         return response()->json([
-            'message' => 'Leave credits restored successfully.',
+            'message' => $isDeduction
+                ? 'Leave credits deducted successfully.'
+                : 'Leave credits restored successfully.',
             'restoration' => $restoration->load(['leaveType', 'restoredByHr']),
         ], 201);
     }
 
     /**
-     * Update an existing leave credit restoration record and adjust leave balance deltas (HR Admin only).
+     * Update an existing leave credit restoration or deduction record and adjust leave balance deltas (HR Admin only).
      */
     public function updateRestoration(Request $request, string $controlNo, int|string $id): JsonResponse
     {
@@ -5578,6 +5641,7 @@ class EmployeeController extends Controller
 
         $validated = $request->validate([
             'target_leave_type_id' => 'required|integer|exists:tblLeaveTypes,id',
+            'transaction_type' => 'nullable|string|in:restore,deduct',
             'particulars' => 'required|string|max:500',
             'start_date' => 'required|date',
             'end_date' => 'nullable|date|after_or_equal:start_date',
@@ -5603,6 +5667,11 @@ class EmployeeController extends Controller
         $particularsText = trim((string) $validated['particulars']);
         $newTargetTypeId = (int) $validated['target_leave_type_id'];
         $newRestoredDays = round((float) $validated['restored_days'], 3);
+        $oldTransactionType = $this->normalizeRestorationTransactionType($restoration->transaction_type ?? null);
+        $newTransactionType = array_key_exists('transaction_type', $validated) && $validated['transaction_type'] !== null
+            ? $this->normalizeRestorationTransactionType($validated['transaction_type'])
+            : $oldTransactionType;
+        $newIsDeduction = $newTransactionType === LeaveRestoration::TYPE_DEDUCT;
 
         $oldTargetTypeId = (int) $restoration->target_leave_type_id;
         $oldRestoredDays = round((float) ($restoration->restored_days ?? 0), 3);
@@ -5616,6 +5685,57 @@ class EmployeeController extends Controller
         $newIsForced = LeaveType::isForcedLeaveType(null, $newTargetTypeId)
             || (is_int($forcedLeaveTypeId) && $forcedLeaveTypeId > 0 && $newTargetTypeId === $forcedLeaveTypeId);
 
+        $deltasByTypeId = [];
+        $addDelta = static function (int $typeId, float $delta) use (&$deltasByTypeId): void {
+            if ($typeId <= 0 || abs($delta) <= 0.0001) {
+                return;
+            }
+
+            $deltasByTypeId[$typeId] = round(($deltasByTypeId[$typeId] ?? 0.0) + $delta, 3);
+        };
+
+        $oldSignedEffect = $this->resolveRestorationSignedDelta($oldTransactionType, $oldRestoredDays);
+        $newSignedEffect = $this->resolveRestorationSignedDelta($newTransactionType, $newRestoredDays);
+
+        $addDelta($oldTargetTypeId, -$oldSignedEffect);
+        if ($oldIsForced && is_int($vacationLeaveTypeId) && $vacationLeaveTypeId > 0 && $vacationLeaveTypeId !== $oldTargetTypeId) {
+            $addDelta($vacationLeaveTypeId, -$oldSignedEffect);
+        }
+
+        $addDelta($newTargetTypeId, $newSignedEffect);
+        if ($newIsForced && is_int($vacationLeaveTypeId) && $vacationLeaveTypeId > 0 && $vacationLeaveTypeId !== $newTargetTypeId) {
+            $addDelta($vacationLeaveTypeId, $newSignedEffect);
+        }
+
+        if ($newIsDeduction) {
+            $deductionTypeIds = [$newTargetTypeId];
+            if ($newIsForced && is_int($vacationLeaveTypeId) && $vacationLeaveTypeId > 0 && $vacationLeaveTypeId !== $newTargetTypeId) {
+                $deductionTypeIds[] = $vacationLeaveTypeId;
+            }
+
+            foreach ($deductionTypeIds as $typeId) {
+                $delta = $deltasByTypeId[$typeId] ?? 0.0;
+                if ($delta >= -0.0001) {
+                    continue;
+                }
+
+                $leaveBalance = LeaveBalance::query()
+                    ->whereIn('employee_control_no', $controlNoCandidates)
+                    ->where('leave_type_id', $typeId)
+                    ->first();
+                $currentBalance = $leaveBalance ? round((float) $leaveBalance->balance, 3) : 0.0;
+                $requiredAmount = round(abs($delta), 3);
+
+                if ($currentBalance < $requiredAmount) {
+                    $typeName = LeaveType::find($typeId)?->name ?? 'leave';
+
+                    return response()->json([
+                        'message' => "Cannot proceed. Insufficient {$typeName} balance. Current balance is {$currentBalance} but this update requires deducting an additional {$requiredAmount}.",
+                    ], 422);
+                }
+            }
+        }
+
         $updatedRestoration = DB::transaction(function () use (
             $restoration,
             $controlNo,
@@ -5628,127 +5748,42 @@ class EmployeeController extends Controller
             $selectedDates,
             $particularsText,
             $newTargetTypeId,
+            $newTransactionType,
             $newRestoredDays,
-            $oldTargetTypeId,
-            $oldRestoredDays,
-            $oldIsForced,
-            $newIsForced,
-            $vacationLeaveTypeId
+            $deltasByTypeId
         ): LeaveRestoration {
             $restorationYear = (int) (Carbon::parse($startDate)->year ?? now()->year);
 
-            if ($newTargetTypeId === $oldTargetTypeId) {
-                $delta = round($newRestoredDays - $oldRestoredDays, 3);
-                if (abs($delta) > 0.0001) {
-                    $leaveBalance = LeaveBalance::query()
-                        ->whereIn('employee_control_no', $controlNoCandidates)
-                        ->where('leave_type_id', $newTargetTypeId)
-                        ->first();
-
-                    if (! $leaveBalance) {
-                        $leaveBalance = LeaveBalance::create([
-                            'employee_control_no' => (string) $controlNo,
-                            'employee_name' => $employee->full_name ?? ($employee->firstname.' '.$employee->surname),
-                            'leave_type_id' => $newTargetTypeId,
-                            'year' => $restorationYear,
-                            'balance' => 0,
-                        ]);
-                    }
-
-                    $leaveBalance->balance = max(0.0, round((float) $leaveBalance->balance + $delta, 3));
-                    $leaveBalance->save();
-
-                    // If target is Forced Leave, also adjust Vacation Leave balance by the same delta
-                    if ($newIsForced && is_int($vacationLeaveTypeId) && $vacationLeaveTypeId > 0 && $vacationLeaveTypeId !== $newTargetTypeId) {
-                        $vlBalance = LeaveBalance::query()
-                            ->whereIn('employee_control_no', $controlNoCandidates)
-                            ->where('leave_type_id', $vacationLeaveTypeId)
-                            ->first();
-
-                        if (! $vlBalance) {
-                            $vlBalance = LeaveBalance::create([
-                                'employee_control_no' => (string) $controlNo,
-                                'employee_name' => $employee->full_name ?? ($employee->firstname.' '.$employee->surname),
-                                'leave_type_id' => $vacationLeaveTypeId,
-                                'year' => $restorationYear,
-                                'balance' => 0,
-                            ]);
-                        }
-
-                        $vlBalance->balance = max(0.0, round((float) $vlBalance->balance + $delta, 3));
-                        $vlBalance->save();
-                    }
-                }
-            } else {
-                // Target leave type changed: revert old type credits
-                if ($oldRestoredDays > 0.0) {
-                    $oldBalance = LeaveBalance::query()
-                        ->whereIn('employee_control_no', $controlNoCandidates)
-                        ->where('leave_type_id', $oldTargetTypeId)
-                        ->first();
-
-                    if ($oldBalance) {
-                        $oldBalance->balance = max(0.0, round((float) $oldBalance->balance - $oldRestoredDays, 3));
-                        $oldBalance->save();
-                    }
-
-                    if ($oldIsForced && is_int($vacationLeaveTypeId) && $vacationLeaveTypeId > 0 && $vacationLeaveTypeId !== $oldTargetTypeId) {
-                        $oldVlBalance = LeaveBalance::query()
-                            ->whereIn('employee_control_no', $controlNoCandidates)
-                            ->where('leave_type_id', $vacationLeaveTypeId)
-                            ->first();
-
-                        if ($oldVlBalance) {
-                            $oldVlBalance->balance = max(0.0, round((float) $oldVlBalance->balance - $oldRestoredDays, 3));
-                            $oldVlBalance->save();
-                        }
-                    }
+            foreach ($deltasByTypeId as $typeId => $delta) {
+                if (abs($delta) <= 0.0001) {
+                    continue;
                 }
 
-                // Add credits to new leave type
-                if ($newRestoredDays > 0.0) {
-                    $newBalance = LeaveBalance::query()
-                        ->whereIn('employee_control_no', $controlNoCandidates)
-                        ->where('leave_type_id', $newTargetTypeId)
-                        ->first();
+                $leaveBalance = LeaveBalance::query()
+                    ->whereIn('employee_control_no', $controlNoCandidates)
+                    ->where('leave_type_id', (int) $typeId)
+                    ->first();
 
-                    if (! $newBalance) {
-                        $newBalance = LeaveBalance::create([
-                            'employee_control_no' => (string) $controlNo,
-                            'employee_name' => $employee->full_name ?? ($employee->firstname.' '.$employee->surname),
-                            'leave_type_id' => $newTargetTypeId,
-                            'year' => $restorationYear,
-                            'balance' => 0,
-                        ]);
+                if (! $leaveBalance) {
+                    if ($delta < 0.0) {
+                        continue;
                     }
 
-                    $newBalance->balance = max(0.0, round((float) $newBalance->balance + $newRestoredDays, 3));
-                    $newBalance->save();
-
-                    if ($newIsForced && is_int($vacationLeaveTypeId) && $vacationLeaveTypeId > 0 && $vacationLeaveTypeId !== $newTargetTypeId) {
-                        $newVlBalance = LeaveBalance::query()
-                            ->whereIn('employee_control_no', $controlNoCandidates)
-                            ->where('leave_type_id', $vacationLeaveTypeId)
-                            ->first();
-
-                        if (! $newVlBalance) {
-                            $newVlBalance = LeaveBalance::create([
-                                'employee_control_no' => (string) $controlNo,
-                                'employee_name' => $employee->full_name ?? ($employee->firstname.' '.$employee->surname),
-                                'leave_type_id' => $vacationLeaveTypeId,
-                                'year' => $restorationYear,
-                                'balance' => 0,
-                            ]);
-                        }
-
-                        $newVlBalance->balance = max(0.0, round((float) $newVlBalance->balance + $newRestoredDays, 3));
-                        $newVlBalance->save();
-                    }
+                    $leaveBalance = LeaveBalance::create([
+                        'employee_control_no' => (string) $controlNo,
+                        'employee_name' => $employee->full_name ?? ($employee->firstname.' '.$employee->surname),
+                        'leave_type_id' => (int) $typeId,
+                        'year' => $restorationYear,
+                        'balance' => 0,
+                    ]);
                 }
+
+                $leaveBalance->balance = max(0.0, round((float) $leaveBalance->balance + $delta, 3));
+                $leaveBalance->save();
             }
 
-            // Update restoration record
             $restoration->target_leave_type_id = $newTargetTypeId;
+            $restoration->transaction_type = $newTransactionType;
             $restoration->particulars = $particularsText;
             $restoration->start_date = $startDate;
             $restoration->end_date = $endDate;
@@ -5764,13 +5799,15 @@ class EmployeeController extends Controller
         });
 
         return response()->json([
-            'message' => 'Restoration record updated successfully.',
+            'message' => $newIsDeduction
+                ? 'Deduction record updated successfully.'
+                : 'Restoration record updated successfully.',
             'restoration' => $updatedRestoration->fresh(['leaveType', 'restoredByHr']),
         ]);
     }
 
     /**
-     * Delete a leave credit restoration record and deduct the credits back from the employee's balance (HR Admin only).
+     * Delete a leave credit restoration or deduction record and reverse its effect on the employee's balance (HR Admin only).
      */
     public function deleteRestoration(Request $request, string $controlNo, int|string $id): JsonResponse
     {
@@ -5804,8 +5841,11 @@ class EmployeeController extends Controller
 
         $targetTypeId = (int) $restoration->target_leave_type_id;
         $restoredDays = round((float) ($restoration->restored_days ?? 0), 3);
+        $transactionType = $this->normalizeRestorationTransactionType($restoration->transaction_type ?? null);
+        $isDeduction = $transactionType === LeaveRestoration::TYPE_DEDUCT;
+        $reversalDelta = -$this->resolveRestorationSignedDelta($transactionType, $restoredDays);
 
-        DB::transaction(function () use ($restoration, $controlNoCandidates, $targetTypeId, $restoredDays): void {
+        DB::transaction(function () use ($restoration, $controlNoCandidates, $targetTypeId, $restoredDays, $reversalDelta): void {
             if ($restoredDays > 0) {
                 $leaveBalance = LeaveBalance::query()
                     ->whereIn('employee_control_no', $controlNoCandidates)
@@ -5813,12 +5853,12 @@ class EmployeeController extends Controller
                     ->first();
 
                 if ($leaveBalance) {
-                    $newBalance = max(0.0, round((float) $leaveBalance->balance - $restoredDays, 3));
+                    $newBalance = max(0.0, round((float) $leaveBalance->balance + $reversalDelta, 3));
                     $leaveBalance->balance = $newBalance;
                     $leaveBalance->save();
                 }
 
-                // If target was Forced Leave, also deduct the restored credits back from Vacation Leave
+                // If target was Forced Leave, also reverse the linked adjustment on Vacation Leave
                 $trackedTypeIdsByKey = $this->resolveLedgerTrackedLeaveTypeIds();
                 $forcedLeaveTypeId = $trackedTypeIdsByKey['forced'] ?? null;
                 $isForcedLeave = LeaveType::isForcedLeaveType(null, $targetTypeId)
@@ -5833,7 +5873,7 @@ class EmployeeController extends Controller
                             ->first();
 
                         if ($vlBalance) {
-                            $vlBalance->balance = max(0.0, round((float) $vlBalance->balance - $restoredDays, 3));
+                            $vlBalance->balance = max(0.0, round((float) $vlBalance->balance + $reversalDelta, 3));
                             $vlBalance->save();
                         }
                     }
@@ -5844,8 +5884,26 @@ class EmployeeController extends Controller
         });
 
         return response()->json([
-            'message' => 'Restoration record deleted and leave balance updated successfully.',
+            'message' => $isDeduction
+                ? 'Deduction record deleted and leave balance restored successfully.'
+                : 'Restoration record deleted and leave balance updated successfully.',
         ]);
+    }
+
+    private function normalizeRestorationTransactionType(mixed $value): string
+    {
+        return strtolower(trim((string) $value)) === LeaveRestoration::TYPE_DEDUCT
+            ? LeaveRestoration::TYPE_DEDUCT
+            : LeaveRestoration::TYPE_RESTORE;
+    }
+
+    private function resolveRestorationSignedDelta(string $transactionType, float $days): float
+    {
+        $normalizedDays = round(max(0.0, $days), 3);
+
+        return $transactionType === LeaveRestoration::TYPE_DEDUCT
+            ? -$normalizedDays
+            : $normalizedDays;
     }
 
     public function deductLateLeave(Request $request, string $controlNo): JsonResponse

@@ -10,11 +10,16 @@ class LeaveRestoration extends Model
 {
     use HasFactory;
 
+    public const TYPE_RESTORE = 'restore';
+
+    public const TYPE_DEDUCT = 'deduct';
+
     protected $table = 'tblLeaveRestorations';
 
     protected $fillable = [
         'employee_control_no',
         'target_leave_type_id',
+        'transaction_type',
         'particulars',
         'start_date',
         'end_date',
@@ -35,6 +40,11 @@ class LeaveRestoration extends Model
             'created_at' => 'datetime',
             'updated_at' => 'datetime',
         ];
+    }
+
+    public function isDeduction(): bool
+    {
+        return strtolower((string) ($this->transaction_type ?? self::TYPE_RESTORE)) === self::TYPE_DEDUCT;
     }
 
     public function leaveType(): BelongsTo
