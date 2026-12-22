@@ -16,7 +16,6 @@ use App\Models\LeaveApplicationPrintLog;
 use App\Models\LeaveApplicationUpdateRequest;
 use App\Models\LeaveBalance;
 use App\Models\LeaveBalanceAccrualHistory;
-use App\Models\LeaveDeferredDeduction;
 use App\Models\LeaveType;
 use App\Models\Notification;
 use App\Services\CocLedgerService;
@@ -318,7 +317,8 @@ class LeaveApplicationController extends Controller
                 $leaveType,
                 $balance,
                 $creditHistoryByType[(int) $leaveType->id] ?? [],
-                $ctoBalanceHours
+                $ctoBalanceHours,
+                (string) $employee->control_no
             )
         ));
     }
@@ -351,7 +351,9 @@ class LeaveApplicationController extends Controller
                 'category',
                 'accrual_rate',
                 'accrual_day_of_month',
+                'max_days',
                 'is_credit_based',
+                'resets_yearly',
                 'allowed_status',
             ])
             ->orderBy('name')
@@ -391,14 +393,15 @@ class LeaveApplicationController extends Controller
             $cocCreditHistoryByType
         );
 
-        $balances = $types->map(function (LeaveType $type) use ($balanceRecordsByType, $creditHistoryByType, $ctoLeaveTypeId, $ctoBalanceHours) {
+        $balances = $types->map(function (LeaveType $type) use ($employee, $balanceRecordsByType, $creditHistoryByType, $ctoLeaveTypeId, $ctoBalanceHours) {
             $balance = $balanceRecordsByType[(int) $type->id] ?? null;
 
             return $this->formatErmsLeaveBalancePayload(
                 $type,
                 $balance instanceof LeaveBalance ? $balance : null,
                 $creditHistoryByType[(int) $type->id] ?? [],
-                $ctoLeaveTypeId !== null && (int) $type->id === $ctoLeaveTypeId ? $ctoBalanceHours : null
+                $ctoLeaveTypeId !== null && (int) $type->id === $ctoLeaveTypeId ? $ctoBalanceHours : null,
+                (string) $employee->control_no
             );
         })->values();
 
@@ -5622,7 +5625,7 @@ class LeaveApplicationController extends Controller
                 );
                 if ($availableFutureQuota + 1e-9 < (float) $futureDays) {
                     return response()->json([
-                        'message' => "Insufficient {$leaveType->name} quota for {$futureYear}. Available for {$futureYear}: "
+                        'message' => "Insufficient {$leaveType->name} credits for {$futureYear}. Available for {$futureYear}: "
                             .self::formatDays($availableFutureQuota)
                             .', Requested: '
                             .self::formatDays((float) $futureDays)
@@ -6502,7 +6505,64 @@ class LeaveApplicationController extends Controller
         $hrisEmployees = HrisEmployee::allByOffice($deptName, null);
         $leaveBalanceLookup = $this->buildLeaveBalanceLookupForEmployees($hrisEmployees);
 
-        $employees = $hrisEmployees->map(function ($employee) use ($leaveBalanceLookup): array {
+        $allLeaveTypes = LeaveType::orderBy('name')->get();
+        $futureYearService = $this->futureYearLeaveService();
+        $resettableLeaveTypes = $allLeaveTypes
+            ->filter(fn (LeaveType $lt): bool => $futureYearService->isResettableYearly($lt))
+            ->values();
+        $resettableTypeIds = $resettableLeaveTypes
+            ->map(fn (LeaveType $lt): int => (int) $lt->id)
+            ->all();
+        $defaultActiveYear = (int) now()->year;
+        $activeYearsByEmployeeAndType = [];
+        $targetYearsToCompute = [];
+        $employeeControlNos = [];
+
+        foreach ($hrisEmployees as $employee) {
+            $controlNo = trim((string) ($employee->control_no ?? ''));
+            if ($controlNo === '') {
+                continue;
+            }
+            $employeeControlNos[] = $controlNo;
+            $normalizedControlNo = $this->normalizeControlNo($controlNo);
+            $employeeBalances = collect($leaveBalanceLookup[$normalizedControlNo] ?? []);
+            $balancesByTypeId = [];
+            foreach ($employeeBalances as $lb) {
+                if ($lb instanceof LeaveBalance) {
+                    $balancesByTypeId[(int) $lb->leave_type_id] = $lb;
+                }
+            }
+
+            foreach ($resettableLeaveTypes as $lt) {
+                $typeId = (int) $lt->id;
+                $lb = $balancesByTypeId[$typeId] ?? null;
+                $activeYear = ($lb && $lb->year !== null && (int) $lb->year >= 2000)
+                    ? (int) $lb->year
+                    : $defaultActiveYear;
+                $activeYearsByEmployeeAndType[$normalizedControlNo][$typeId] = $activeYear;
+                $targetYearsToCompute[$activeYear + 1] = true;
+            }
+        }
+
+        $committedByTargetYear = [];
+        if ($resettableTypeIds !== [] && $employeeControlNos !== []) {
+            foreach (array_keys($targetYearsToCompute) as $targetYear) {
+                $committedByTargetYear[(int) $targetYear] = $futureYearService->getCommittedDaysForEmployeesFutureYear(
+                    $employeeControlNos,
+                    $resettableTypeIds,
+                    (int) $targetYear,
+                    $activeYearsByEmployeeAndType
+                );
+            }
+        }
+
+        $employees = $hrisEmployees->map(function ($employee) use (
+            $leaveBalanceLookup,
+            $resettableLeaveTypes,
+            $activeYearsByEmployeeAndType,
+            $committedByTargetYear,
+            $defaultActiveYear
+        ): array {
             $controlNo = trim((string) ($employee->control_no ?? ''));
             $fullName = trim(implode(' ', array_filter([
                 trim((string) ($employee->firstname ?? '')),
@@ -6511,6 +6571,33 @@ class LeaveApplicationController extends Controller
             ])));
             $normalizedControlNo = $this->normalizeControlNo($controlNo);
             $leaveBalances = $leaveBalanceLookup[$normalizedControlNo] ?? [];
+            $futureYearQuotas = [];
+
+            foreach ($resettableLeaveTypes as $lt) {
+                $typeId = (int) $lt->id;
+                $activeYear = $activeYearsByEmployeeAndType[$normalizedControlNo][$typeId] ?? $defaultActiveYear;
+                $nextYear = $activeYear + 1;
+                $maxDays = round(max((float) ($lt->max_days ?? 0), 0.0), 3);
+                $committed = (float) ($committedByTargetYear[$nextYear][$normalizedControlNo][$typeId] ?? 0.0);
+                $available = round(max($maxDays - $committed, 0.0), 3);
+
+                $futureYearQuotas[(string) $typeId] = [
+                    'leave_type_id' => $typeId,
+                    'leave_type_name' => $lt->name,
+                    'category' => $lt->category,
+                    'resets_yearly' => true,
+                    'max_days' => $maxDays,
+                    'active_year' => $activeYear,
+                    'quotas_by_year' => [
+                        (string) $nextYear => [
+                            'year' => $nextYear,
+                            'max_days' => $maxDays,
+                            'committed_days' => $committed,
+                            'available_days' => $available,
+                        ],
+                    ],
+                ];
+            }
 
             return [
                 'control_no' => $controlNo,
@@ -6532,13 +6619,16 @@ class LeaveApplicationController extends Controller
                     'leave_type_name' => trim((string) ($leaveBalance->leave_type_name ?? $leaveBalance->leaveType?->name ?? '')),
                     'balance' => (float) $leaveBalance->balance,
                 ])->values(),
+                'future_year_quotas' => $futureYearQuotas,
             ];
         })->values();
 
-        $leaveTypes = LeaveType::orderBy('name')->get()->map(fn ($lt) => [
+        $leaveTypes = $allLeaveTypes->map(fn ($lt) => [
             'id' => $lt->id,
             'name' => $lt->name,
+            'category' => $lt->category,
             'is_credit_based' => $lt->is_credit_based,
+            'resets_yearly' => (bool) $lt->resets_yearly,
             'max_days' => $lt->max_days,
             'requires_documents' => (bool) $lt->requires_documents,
             'allowed_status' => $lt->normalizedAllowedStatuses(),
@@ -8829,7 +8919,8 @@ class LeaveApplicationController extends Controller
         LeaveType $leaveType,
         ?LeaveBalance $balance,
         array $deductionHistory = [],
-        ?float $ctoBalanceHours = null
+        ?float $ctoBalanceHours = null,
+        ?string $employeeControlNo = null
     ): array {
         $accrualHistory = [];
         if ($balance) {
@@ -8880,9 +8971,35 @@ class LeaveApplicationController extends Controller
             )
             : null;
 
+        $futureYearService = $this->futureYearLeaveService();
+        $isResettableYearly = $futureYearService->isResettableYearly($leaveType);
+        $activeYear = $balance?->year !== null ? (int) $balance->year : (int) now()->year;
+        $futureYearQuotas = [];
+        if ($isResettableYearly && $employeeControlNo !== null && trim($employeeControlNo) !== '') {
+            $maxDays = round(max((float) ($leaveType->max_days ?? 0), 0.0), 3);
+            $nextYear = $activeYear + 1;
+            $committed = $futureYearService->getCommittedDaysForFutureYear(
+                $employeeControlNo,
+                (int) $leaveType->id,
+                $nextYear
+            );
+            $available = round(max($maxDays - $committed, 0.0), 3);
+            $futureYearQuotas[(string) $nextYear] = [
+                'year' => $nextYear,
+                'max_days' => $maxDays,
+                'committed_days' => $committed,
+                'available_days' => $available,
+            ];
+        }
+
         return [
             'leave_type_id' => (int) $leaveType->id,
             'leave_type_name' => $leaveType->name,
+            'category' => $leaveType->category,
+            'resets_yearly' => (bool) $leaveType->resets_yearly,
+            'max_days' => $leaveType->max_days !== null ? (float) $leaveType->max_days : null,
+            'active_year' => $activeYear,
+            'future_year_quotas' => $futureYearQuotas,
             'balance' => $balance ? (float) $balance->balance : 0.0,
             'balance_hours' => $resolvedBalanceHours,
             'available_balance_hours' => $resolvedBalanceHours,
@@ -8904,7 +9021,8 @@ class LeaveApplicationController extends Controller
         array $typesByName,
         array $balanceRecordsByType,
         array $deductionHistoryByType,
-        string $leaveTypeName
+        string $leaveTypeName,
+        ?string $employeeControlNo = null
     ): array {
         $type = $typesByName[strtolower(trim($leaveTypeName))] ?? null;
         if (! $type instanceof LeaveType) {
@@ -8916,7 +9034,9 @@ class LeaveApplicationController extends Controller
         return $this->formatErmsLeaveBalancePayload(
             $type,
             $balance instanceof LeaveBalance ? $balance : null,
-            $deductionHistoryByType[(int) $type->id] ?? []
+            $deductionHistoryByType[(int) $type->id] ?? [],
+            null,
+            $employeeControlNo
         );
     }
 
@@ -8928,6 +9048,7 @@ class LeaveApplicationController extends Controller
     ): array {
         $isContractual = $this->resolveEmploymentStatusKey($employee->status ?? null)
             === LeaveType::EMPLOYMENT_STATUS_CONTRACTUAL;
+        $employeeControlNo = isset($employee->control_no) ? (string) $employee->control_no : null;
 
         return [
             'vacation' => $isContractual
@@ -8936,7 +9057,8 @@ class LeaveApplicationController extends Controller
                     $typesByName,
                     $balanceRecordsByType,
                     $deductionHistoryByType,
-                    'Vacation Leave'
+                    'Vacation Leave',
+                    $employeeControlNo
                 ),
             'sick' => $isContractual
                 ? $this->emptyErmsLeaveBalancePayload('Sick Leave')
@@ -8944,13 +9066,15 @@ class LeaveApplicationController extends Controller
                     $typesByName,
                     $balanceRecordsByType,
                     $deductionHistoryByType,
-                    'Sick Leave'
+                    'Sick Leave',
+                    $employeeControlNo
                 ),
             'wellness' => $this->buildErmsAccruedLeaveCard(
                 $typesByName,
                 $balanceRecordsByType,
                 $deductionHistoryByType,
-                'Wellness Leave'
+                'Wellness Leave',
+                $employeeControlNo
             ),
         ];
     }
@@ -16176,14 +16300,14 @@ class LeaveApplicationController extends Controller
                 );
                 if ($availableFutureQuota + 1e-9 < (float) $futureDays) {
                     return response()->json([
-                        'message' => "Insufficient {$leaveType->name} quota for {$futureYear}. Available for {$futureYear}: "
+                        'message' => "Insufficient {$leaveType->name} credits for {$futureYear}. Available for {$futureYear}: "
                             .self::formatDays($availableFutureQuota)
                             .', Requested: '
                             .self::formatDays((float) $futureDays)
                             .'.',
                         'errors' => [
                             'total_days' => [
-                                "Only "
+                                'Only '
                                 .self::formatDays($availableFutureQuota)
                                 ." day(s) of {$leaveType->name} remain available for {$futureYear}.",
                             ],

@@ -673,7 +673,7 @@ class AdminDashboardController extends Controller
                 );
                 if ($availableFutureQuota + 1e-9 < (float) $futureDays) {
                     return response()->json([
-                        'message' => "Insufficient {$leaveType->name} quota for {$futureYear}. Available for {$futureYear}: "
+                        'message' => "Insufficient {$leaveType->name} credits for {$futureYear}. Available for {$futureYear}: "
                             .self::formatDays($availableFutureQuota)
                             .', Requested: '
                             .self::formatDays((float) $futureDays)

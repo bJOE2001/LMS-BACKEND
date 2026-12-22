@@ -225,6 +225,115 @@ class FutureYearResettableLeaveService
         return round(max($committed, 0.0), 3);
     }
 
+    /**
+     * Batch-compute committed days for a future year across multiple employees and leave types.
+     *
+     * @param  array<int, string>  $employeeControlNos
+     * @param  array<int, int>  $leaveTypeIds
+     * @param  array<string, array<int, int>>  $activeYearsByEmployeeAndType
+     * @return array<string, array<int, float>>
+     */
+    public function getCommittedDaysForEmployeesFutureYear(
+        array $employeeControlNos,
+        array $leaveTypeIds,
+        int $targetYear,
+        array $activeYearsByEmployeeAndType = []
+    ): array {
+        $normalizedTypeIds = array_values(array_unique(array_filter(
+            array_map('intval', $leaveTypeIds),
+            static fn (int $id): bool => $id > 0
+        )));
+        if ($normalizedTypeIds === []) {
+            return [];
+        }
+
+        $allCandidates = [];
+        foreach ($employeeControlNos as $controlNo) {
+            foreach ($this->controlNoCandidates((string) $controlNo) as $candidate) {
+                $allCandidates[$candidate] = true;
+            }
+        }
+        $candidateList = array_keys($allCandidates);
+        if ($candidateList === []) {
+            return [];
+        }
+
+        $committed = [];
+        $candidateChunks = array_chunk($candidateList, 1000);
+
+        if ($this->tableExists()) {
+            foreach ($candidateChunks as $chunk) {
+                $rows = LeaveDeferredDeduction::query()
+                    ->whereIn('employee_control_no', $chunk)
+                    ->whereIn('leave_type_id', $normalizedTypeIds)
+                    ->where('target_year', $targetYear)
+                    ->where('status', LeaveDeferredDeduction::STATUS_PENDING)
+                    ->select(['employee_control_no', 'leave_type_id', 'days'])
+                    ->get();
+
+                foreach ($rows as $row) {
+                    $normalizedKey = $this->normalizeControlNoKey((string) $row->employee_control_no);
+                    $typeId = (int) $row->leave_type_id;
+                    $committed[$normalizedKey][$typeId] = round(
+                        ($committed[$normalizedKey][$typeId] ?? 0.0) + (float) $row->days,
+                        3
+                    );
+                }
+            }
+        }
+
+        $defaultActiveYear = min((int) Carbon::now()->year, $targetYear - 1);
+
+        foreach ($candidateChunks as $chunk) {
+            $pendingApps = LeaveApplication::query()
+                ->whereIn('employee_control_no', $chunk)
+                ->whereIn('leave_type_id', $normalizedTypeIds)
+                ->where('is_monetization', false)
+                ->whereIn('status', [
+                    LeaveApplication::STATUS_PENDING_ADMIN,
+                    LeaveApplication::STATUS_PENDING_HR,
+                ])
+                ->whereRaw(
+                    'UPPER(LTRIM(RTRIM(COALESCE(pay_mode, ?)))) <> ?',
+                    [LeaveApplication::PAY_MODE_WITH_PAY, LeaveApplication::PAY_MODE_WITHOUT_PAY]
+                )
+                ->get();
+
+            foreach ($pendingApps as $pendingApp) {
+                $deductibleDays = round(max((float) ($pendingApp->deductible_days ?? $pendingApp->total_days ?? 0.0), 0.0), 3);
+                if ($deductibleDays <= 0.0) {
+                    continue;
+                }
+
+                $normalizedKey = $this->normalizeControlNoKey((string) $pendingApp->employee_control_no);
+                $typeId = (int) $pendingApp->leave_type_id;
+                $activeYear = $activeYearsByEmployeeAndType[$normalizedKey][$typeId] ?? $defaultActiveYear;
+                $effectiveActiveYear = min($activeYear, $targetYear - 1);
+
+                $split = $this->splitDeductibleDaysByYear(
+                    $pendingApp->resolvedSelectedDates(),
+                    is_array($pendingApp->selected_date_coverage) ? $pendingApp->selected_date_coverage : null,
+                    is_array($pendingApp->selected_date_pay_status) ? $pendingApp->selected_date_pay_status : null,
+                    $deductibleDays,
+                    $pendingApp->start_date?->toDateString(),
+                    $effectiveActiveYear
+                );
+
+                $futureDays = (float) ($split['future_days_by_year'][$targetYear] ?? 0.0);
+                if ($futureDays <= 0.0) {
+                    continue;
+                }
+
+                $committed[$normalizedKey][$typeId] = round(
+                    ($committed[$normalizedKey][$typeId] ?? 0.0) + $futureDays,
+                    3
+                );
+            }
+        }
+
+        return $committed;
+    }
+
     public function getAvailableQuotaForFutureYear(
         string $employeeControlNo,
         LeaveType $leaveType,
@@ -682,6 +791,22 @@ class FutureYearResettableLeaveService
         } catch (\Throwable) {
             return null;
         }
+    }
+
+    private function normalizeControlNoKey(string $controlNo): string
+    {
+        $trimmed = trim($controlNo);
+        if ($trimmed === '') {
+            return '';
+        }
+
+        if (preg_match('/^\d+$/', $trimmed)) {
+            $stripped = ltrim($trimmed, '0');
+
+            return $stripped !== '' ? $stripped : '0';
+        }
+
+        return $trimmed;
     }
 
     /**
