@@ -1773,6 +1773,7 @@ class LeaveWorkflowService
             if ($refundCallback !== null) {
                 $refundCallback();
             }
+            app(FutureYearResettableLeaveService::class)->cancelPendingDeferredDeductions((int) $app->id);
 
             $app->update([
                 'status' => LeaveApplication::STATUS_CANCELLED,
@@ -2462,6 +2463,10 @@ class LeaveWorkflowService
             DB::transaction(function () use (
                 $app,
                 $hr,
+                $selectedRecallDateKeys,
+                $deductsBalance,
+                $leaveType,
+                $applicationDeductibleDays,
                 $primaryRestoreDays,
                 $linkedForcedRestoreDays,
                 $linkedVacationRestoreDays,
@@ -2474,6 +2479,33 @@ class LeaveWorkflowService
                 $pendingUpdateRequest,
                 $pendingReviewRemarks
             ): void {
+                $isForcedRecall = $forcedLeaveTypeId !== null && (int) $app->leave_type_id === $forcedLeaveTypeId;
+                $deferredReduction = app(FutureYearResettableLeaveService::class)->reducePendingDeferredDeductionsForRecalledDates(
+                    $app,
+                    $selectedRecallDateKeys,
+                    $isForcedRecall,
+                    $vacationLeaveTypeId
+                );
+                $remainingRecallDates = $deferredReduction['remaining_date_keys'] ?? $selectedRecallDateKeys;
+                if ($remainingRecallDates !== $selectedRecallDateKeys) {
+                    $recomputedDetails = $deductsBalance && $remainingRecallDates !== []
+                        ? $this->resolveRecallRestorableDetails($app, $remainingRecallDates)
+                        : ['days' => 0.0, 'dates' => []];
+                    $recomputedDays = round((float) ($recomputedDetails['days'] ?? 0.0), 3);
+                    $primaryRestoreDays = min(
+                        $recomputedDays,
+                        $this->creditService->resolveStoredPrimaryLeaveDeduction($app, $leaveType, $applicationDeductibleDays)
+                    );
+                    $linkedForcedRestoreDays = min(
+                        $recomputedDays,
+                        $this->creditService->resolveStoredLinkedForcedLeaveDeduction($app, $leaveType, $applicationDeductibleDays)
+                    );
+                    $linkedVacationRestoreDays = min(
+                        $recomputedDays,
+                        $this->creditService->resolveStoredLinkedVacationLeaveDeduction($app, $leaveType, $applicationDeductibleDays)
+                    );
+                }
+
                 if ($primaryRestoreDays > 0.0) {
                     $this->creditService->restoreApplicationBalance($app, (int) $app->leave_type_id, $primaryRestoreDays);
                 }
@@ -5542,6 +5574,7 @@ class LeaveWorkflowService
                         $employeeResolver
                     );
                 }
+                app(FutureYearResettableLeaveService::class)->cancelPendingDeferredDeductions((int) $app->id);
 
                 $app->fill($updateAttributes);
 
@@ -5549,29 +5582,67 @@ class LeaveWorkflowService
                 $linkedVacationLeaveDeductedDays = 0.0;
                 $linkedSickLeaveDeductedDays = 0.0;
                 if ($targetDeductsBalance && $targetDeductibleDays > 0.0) {
-                    $linkedDeductions = $this->creditService->deductApplicationTrackedBalances(
-                        $app,
-                        (int) $app->leave_type_id,
-                        $targetDeductibleDays,
-                        $targetTotalDays,
-                        $targetIsCtoDeduction,
-                        $targetShouldDeductForcedLeave,
-                        $forcedLeaveTypeId,
-                        $targetShouldDeductVacationLeave,
-                        $vacationLeaveTypeId,
-                        (bool) ($payload['allow_sl_vl_cross_deduction'] ?? false),
-                        $this->creditService->resolveSickLeaveTypeId(),
-                        $balanceConflictError,
-                        false,
-                        $adminControlNoResolver,
-                        $candidatesResolver,
-                        fn (LeaveApplication $a) => $this->eligibilityService()->resolveStoredMonetizationLeaveCreditComponents($a),
-                        $employeeResolver,
-                        fn (array $d, ?array $c, float $t, ?string $e) => $this->calculationService->resolveDateCoverageWeights($d, $c, $t, $e)
-                    );
-                    $linkedForcedLeaveDeductedDays = (float) ($linkedDeductions['linked_forced_leave_deducted_days'] ?? 0.0);
-                    $linkedVacationLeaveDeductedDays = (float) ($linkedDeductions['linked_vacation_leave_deducted_days'] ?? 0.0);
-                    $linkedSickLeaveDeductedDays = (float) ($linkedDeductions['linked_sick_leave_deducted_days'] ?? 0.0);
+                    $editFutureService = app(FutureYearResettableLeaveService::class);
+                    $editOwnerControlNo = $this->creditService->resolveApplicationBalanceOwnerControlNo($app, $adminControlNoResolver);
+                    $editImmediateDays = $targetDeductibleDays;
+                    $editFutureDaysByYear = [];
+                    if ($editOwnerControlNo !== null && $editFutureService->isResettableYearly($leaveType)) {
+                        $editActiveYear = $editFutureService->resolveActiveBalanceYear(
+                            $editOwnerControlNo,
+                            $this->creditService->resolveCanonicalLeaveTypeId((int) $app->leave_type_id) ?? (int) $app->leave_type_id
+                        );
+                        $editSplit = $editFutureService->splitDeductibleDaysByYear(
+                            $app->resolvedSelectedDates(),
+                            is_array($app->selected_date_coverage) ? $app->selected_date_coverage : null,
+                            is_array($app->selected_date_pay_status) ? $app->selected_date_pay_status : null,
+                            $targetDeductibleDays,
+                            $app->start_date?->toDateString(),
+                            $editActiveYear
+                        );
+                        $editImmediateDays = (float) ($editSplit['current_year_days'] ?? $targetDeductibleDays);
+                        $editFutureDaysByYear = is_array($editSplit['future_days_by_year'] ?? null)
+                            ? $editSplit['future_days_by_year']
+                            : [];
+                    }
+
+                    if ($editImmediateDays > 0.0) {
+                        $linkedDeductions = $this->creditService->deductApplicationTrackedBalances(
+                            $app,
+                            (int) $app->leave_type_id,
+                            $editImmediateDays,
+                            $targetTotalDays,
+                            $targetIsCtoDeduction,
+                            $targetShouldDeductForcedLeave,
+                            $forcedLeaveTypeId,
+                            $targetShouldDeductVacationLeave,
+                            $vacationLeaveTypeId,
+                            (bool) ($payload['allow_sl_vl_cross_deduction'] ?? false),
+                            $this->creditService->resolveSickLeaveTypeId(),
+                            $balanceConflictError,
+                            false,
+                            $adminControlNoResolver,
+                            $candidatesResolver,
+                            fn (LeaveApplication $a) => $this->eligibilityService()->resolveStoredMonetizationLeaveCreditComponents($a),
+                            $employeeResolver,
+                            fn (array $d, ?array $c, float $t, ?string $e) => $this->calculationService->resolveDateCoverageWeights($d, $c, $t, $e)
+                        );
+                        $linkedForcedLeaveDeductedDays = (float) ($linkedDeductions['linked_forced_leave_deducted_days'] ?? 0.0);
+                        $linkedVacationLeaveDeductedDays = (float) ($linkedDeductions['linked_vacation_leave_deducted_days'] ?? 0.0);
+                        $linkedSickLeaveDeductedDays = (float) ($linkedDeductions['linked_sick_leave_deducted_days'] ?? 0.0);
+                    }
+
+                    if ($editFutureDaysByYear !== [] && $editOwnerControlNo !== null) {
+                        $editCanonicalTypeId = $this->creditService->resolveCanonicalLeaveTypeId((int) $app->leave_type_id) ?? (int) $app->leave_type_id;
+                        $editIsForced = $forcedLeaveTypeId !== null && $editCanonicalTypeId === $forcedLeaveTypeId;
+                        $editFutureService->recordPendingDeferredDeductions(
+                            $app,
+                            $editOwnerControlNo,
+                            $editCanonicalTypeId,
+                            $editFutureDaysByYear,
+                            $editIsForced,
+                            $vacationLeaveTypeId
+                        );
+                    }
                 } elseif ($targetDeductibleDays > 0.0) {
                     $sickLeaveTypeId = $this->creditService->resolveSickLeaveTypeId();
                     $employeeControlNo = (string) ($app->employee_control_no ?? '');
@@ -6144,6 +6215,7 @@ class LeaveWorkflowService
                             $findEmployeeByControlNo
                         );
                     }
+                    app(FutureYearResettableLeaveService::class)->cancelPendingDeferredDeductions((int) $app->id);
                 },
                 deductCallback: function () use (
                     $app,
@@ -6156,6 +6228,10 @@ class LeaveWorkflowService
                     $forcedLeaveTypeId,
                     $targetShouldDeductVacationLeave,
                     $vacationLeaveTypeId,
+                    $targetSelectedDates,
+                    $targetSelectedDateCoverage,
+                    $targetSelectedDatePayStatus,
+                    $targetStartDate,
                     $payload,
                     $balanceConflictError,
                     $adminControlNoResolver,
@@ -6166,32 +6242,79 @@ class LeaveWorkflowService
                         return [];
                     }
 
-                    $linkedDeductions = $this->creditService->deductApplicationTrackedBalances(
-                        $app,
-                        $targetLeaveTypeId,
-                        $targetDeductibleDays,
-                        $targetTotalDays,
-                        $targetIsCtoDeduction,
-                        $targetShouldDeductForcedLeave,
-                        $forcedLeaveTypeId,
-                        $targetShouldDeductVacationLeave,
-                        $vacationLeaveTypeId,
-                        (bool) ($payload['allow_sl_vl_cross_deduction'] ?? $app->allow_sl_vl_cross_deduction ?? false),
-                        $this->creditService->resolveSickLeaveTypeId(),
-                        $balanceConflictError,
-                        false,
-                        $adminControlNoResolver,
-                        $candidatesResolver,
-                        fn (LeaveApplication $a) => $this->eligibilityService()->resolveStoredMonetizationLeaveCreditComponents($a),
-                        $findEmployeeByControlNo,
-                        fn (array $d, ?array $c, float $t, ?string $e) => $this->calculationService->resolveDateCoverageWeights($d, $c, $t, $e)
-                    );
+                    $updFutureService = app(FutureYearResettableLeaveService::class);
+                    $updOwnerControlNo = $this->creditService->resolveApplicationBalanceOwnerControlNo($app, $adminControlNoResolver);
+                    $updLeaveType = LeaveType::find($targetLeaveTypeId);
+                    $updImmediateDays = $targetDeductibleDays;
+                    $updFutureDaysByYear = [];
+                    if ($updOwnerControlNo !== null && $updFutureService->isResettableYearly($updLeaveType)) {
+                        $updActiveYear = $updFutureService->resolveActiveBalanceYear(
+                            $updOwnerControlNo,
+                            $this->creditService->resolveCanonicalLeaveTypeId($targetLeaveTypeId) ?? $targetLeaveTypeId
+                        );
+                        $updSplit = $updFutureService->splitDeductibleDaysByYear(
+                            $targetSelectedDates,
+                            is_array($targetSelectedDateCoverage) ? $targetSelectedDateCoverage : null,
+                            is_array($targetSelectedDatePayStatus) ? $targetSelectedDatePayStatus : null,
+                            $targetDeductibleDays,
+                            $targetStartDate,
+                            $updActiveYear
+                        );
+                        $updImmediateDays = (float) ($updSplit['current_year_days'] ?? $targetDeductibleDays);
+                        $updFutureDaysByYear = is_array($updSplit['future_days_by_year'] ?? null)
+                            ? $updSplit['future_days_by_year']
+                            : [];
+                    }
 
-                    return [
-                        'linked_forced_leave_deducted_days' => (float) ($linkedDeductions['linked_forced_leave_deducted_days'] ?? 0.0),
-                        'linked_vacation_leave_deducted_days' => (float) ($linkedDeductions['linked_vacation_leave_deducted_days'] ?? 0.0),
-                        'linked_sick_leave_deducted_days' => (float) ($linkedDeductions['linked_sick_leave_deducted_days'] ?? 0.0),
+                    $result = [
+                        'linked_forced_leave_deducted_days' => 0.0,
+                        'linked_vacation_leave_deducted_days' => 0.0,
+                        'linked_sick_leave_deducted_days' => 0.0,
                     ];
+
+                    if ($updImmediateDays > 0.0) {
+                        $linkedDeductions = $this->creditService->deductApplicationTrackedBalances(
+                            $app,
+                            $targetLeaveTypeId,
+                            $updImmediateDays,
+                            $targetTotalDays,
+                            $targetIsCtoDeduction,
+                            $targetShouldDeductForcedLeave,
+                            $forcedLeaveTypeId,
+                            $targetShouldDeductVacationLeave,
+                            $vacationLeaveTypeId,
+                            (bool) ($payload['allow_sl_vl_cross_deduction'] ?? $app->allow_sl_vl_cross_deduction ?? false),
+                            $this->creditService->resolveSickLeaveTypeId(),
+                            $balanceConflictError,
+                            false,
+                            $adminControlNoResolver,
+                            $candidatesResolver,
+                            fn (LeaveApplication $a) => $this->eligibilityService()->resolveStoredMonetizationLeaveCreditComponents($a),
+                            $findEmployeeByControlNo,
+                            fn (array $d, ?array $c, float $t, ?string $e) => $this->calculationService->resolveDateCoverageWeights($d, $c, $t, $e)
+                        );
+
+                        $result = [
+                            'linked_forced_leave_deducted_days' => (float) ($linkedDeductions['linked_forced_leave_deducted_days'] ?? 0.0),
+                            'linked_vacation_leave_deducted_days' => (float) ($linkedDeductions['linked_vacation_leave_deducted_days'] ?? 0.0),
+                            'linked_sick_leave_deducted_days' => (float) ($linkedDeductions['linked_sick_leave_deducted_days'] ?? 0.0),
+                        ];
+                    }
+
+                    if ($updFutureDaysByYear !== [] && $updOwnerControlNo !== null) {
+                        $updCanonicalTypeId = $this->creditService->resolveCanonicalLeaveTypeId($targetLeaveTypeId) ?? $targetLeaveTypeId;
+                        $updIsForced = $forcedLeaveTypeId !== null && $updCanonicalTypeId === $forcedLeaveTypeId;
+                        $updFutureService->recordPendingDeferredDeductions(
+                            $app,
+                            $updOwnerControlNo,
+                            $updCanonicalTypeId,
+                            $updFutureDaysByYear,
+                            $updIsForced,
+                            $vacationLeaveTypeId
+                        );
+                    }
+
+                    return $result;
                 },
                 ctoSyncCallback: function () use ($app, $candidatesResolver, $findEmployeeByControlNo): void {
                     if ($app->employee_control_no) {
@@ -6572,7 +6695,12 @@ class LeaveWorkflowService
                 : null,
             false,
             $employeeResolver,
-            fn (string $no, int $typeId) => $this->creditService->resolveEmployeeLeaveBalanceSnapshot($no, $typeId, $candidatesResolver)
+            fn (string $no, int $typeId) => $this->creditService->resolveEmployeeLeaveBalanceSnapshot($no, $typeId, $candidatesResolver),
+            $selectedDates,
+            is_array($app->selected_date_coverage) ? $app->selected_date_coverage : null,
+            $requestedPayStatus,
+            $app->start_date?->toDateString(),
+            (int) $app->id
         );
         if ($eligibility instanceof JsonResponse) {
             return $eligibility;
@@ -6909,6 +7037,61 @@ class LeaveWorkflowService
             $normalizedPayMode
         ) && $daysToDeduct > 0;
         $isCtoDeduction = $this->creditService->isCtoLeaveType($leaveType, (int) $app->leave_type_id);
+        $futureYearService = app(FutureYearResettableLeaveService::class);
+        $ownerControlNoForFutureYear = $this->creditService->resolveApplicationBalanceOwnerControlNo($app, $adminControlNoResolver);
+        $futureYearSplit = [
+            'current_year_days' => $daysToDeduct,
+            'future_days_by_year' => [],
+            'has_future_year' => false,
+        ];
+        if (
+            $needsDeduction
+            && ! (bool) $app->is_monetization
+            && $ownerControlNoForFutureYear !== null
+            && $futureYearService->isResettableYearly($leaveType)
+        ) {
+            $activeBalanceYear = $futureYearService->resolveActiveBalanceYear(
+                $ownerControlNoForFutureYear,
+                $this->creditService->resolveCanonicalLeaveTypeId((int) $app->leave_type_id) ?? (int) $app->leave_type_id
+            );
+            $futureYearSplit = $futureYearService->splitDeductibleDaysByYear(
+                $app->resolvedSelectedDates(),
+                is_array($app->selected_date_coverage) ? $app->selected_date_coverage : null,
+                $resolvedSelectedDatePayStatus,
+                $daysToDeduct,
+                $app->start_date?->toDateString(),
+                $activeBalanceYear
+            );
+        }
+        $immediateDaysToDeduct = (float) ($futureYearSplit['current_year_days'] ?? $daysToDeduct);
+        $futureDaysByYear = is_array($futureYearSplit['future_days_by_year'] ?? null)
+            ? $futureYearSplit['future_days_by_year']
+            : [];
+        $hasFutureYearDeferred = $futureDaysByYear !== [];
+        if ($hasFutureYearDeferred && $ownerControlNoForFutureYear !== null) {
+            foreach ($futureDaysByYear as $futureYear => $futureDays) {
+                $availableFutureQuota = $futureYearService->getAvailableQuotaForFutureYear(
+                    $ownerControlNoForFutureYear,
+                    $leaveType,
+                    (int) $futureYear,
+                    (int) $app->id
+                );
+                if ($availableFutureQuota + 1e-9 < (float) $futureDays) {
+                    return response()->json([
+                        'message' => "Insufficient {$leaveType->name} quota for {$futureYear}. Available for {$futureYear}: "
+                            .self::formatDays($availableFutureQuota)
+                            .', Requested: '
+                            .self::formatDays((float) $futureDays)
+                            .'.',
+                    ], 422);
+                }
+            }
+
+            $requiredPrimaryLeaveDays = $isForcedLeaveApplication ? 0.0 : $immediateDaysToDeduct;
+            if ($isForcedLeaveApplication) {
+                $requiredVacationLeaveDays = round(max($daysToDeduct, 0.0), 3);
+            }
+        }
 
         if ($needsDeduction && $app->employee_control_no && $isCtoDeduction) {
             $this->creditService->syncEmployeeCtoBalance(
@@ -6982,7 +7165,9 @@ class LeaveWorkflowService
                 $requiredVacationLeaveDays,
                 $requiredLinkedSickLeaveDays,
                 $vacationLeaveTypeId,
-                fn (float $bal, float $req) => $this->eligibilityService()->validateMonetizationBalanceRules($bal, $req)
+                fn (float $bal, float $req) => $this->eligibilityService()->validateMonetizationBalanceRules($bal, $req),
+                $hasFutureYearDeferred,
+                $ownerControlNoForFutureYear
             );
             if ($balanceValidationResponse instanceof JsonResponse) {
                 return $balanceValidationResponse;
@@ -7006,6 +7191,11 @@ class LeaveWorkflowService
                 $shouldDeductForcedLeave,
                 $shouldDeductVacationLeave,
                 $daysToDeduct,
+                $immediateDaysToDeduct,
+                $futureDaysByYear,
+                $futureYearService,
+                $ownerControlNoForFutureYear,
+                $isForcedLeaveApplication,
                 $requestedTotalDays,
                 $ctoDeductedHours,
                 $isCtoDeduction,
@@ -7022,11 +7212,11 @@ class LeaveWorkflowService
                 &$linkedVacationLeaveDeductedDays,
                 &$linkedSickLeaveDeductedDays
             ): void {
-                if ($needsDeduction) {
+                if ($needsDeduction && $immediateDaysToDeduct > 0.0) {
                     $linkedDeductions = $this->creditService->deductApplicationTrackedBalances(
                         $app,
                         (int) $app->leave_type_id,
-                        $daysToDeduct,
+                        $immediateDaysToDeduct,
                         $requestedTotalDays,
                         $isCtoDeduction,
                         $shouldDeductForcedLeave,
@@ -7046,6 +7236,18 @@ class LeaveWorkflowService
                     $linkedForcedLeaveDeductedDays = (float) ($linkedDeductions['linked_forced_leave_deducted_days'] ?? 0.0);
                     $linkedVacationLeaveDeductedDays = (float) ($linkedDeductions['linked_vacation_leave_deducted_days'] ?? 0.0);
                     $linkedSickLeaveDeductedDays = (float) ($linkedDeductions['linked_sick_leave_deducted_days'] ?? 0.0);
+                }
+
+                if ($needsDeduction && $futureDaysByYear !== [] && $ownerControlNoForFutureYear !== null) {
+                    $canonicalPrimaryTypeId = $this->creditService->resolveCanonicalLeaveTypeId((int) $app->leave_type_id) ?? (int) $app->leave_type_id;
+                    $futureYearService->recordPendingDeferredDeductions(
+                        $app,
+                        $ownerControlNoForFutureYear,
+                        $canonicalPrimaryTypeId,
+                        $futureDaysByYear,
+                        $isForcedLeaveApplication,
+                        $vacationLeaveTypeId
+                    );
                 }
 
                 $app->update([
@@ -7693,7 +7895,11 @@ class LeaveWorkflowService
             $ctoDeductedHours > 0 ? $ctoDeductedHours : null,
             false,
             $findEmployeeByControlNo,
-            fn (string $no, int $typeId) => $this->creditService->resolveEmployeeLeaveBalanceSnapshot($no, $typeId, $candidatesResolver)
+            fn (string $no, int $typeId) => $this->creditService->resolveEmployeeLeaveBalanceSnapshot($no, $typeId, $candidatesResolver),
+            $resolvedSelectedDates,
+            $selectedDateCoverage,
+            $selectedDatePayStatus,
+            (string) ($validated['start_date'] ?? '')
         );
         if ($eligibility instanceof JsonResponse) {
             return $eligibility;
@@ -7762,15 +7968,18 @@ class LeaveWorkflowService
 
         $forcedLeaveTypeId = $this->creditService->resolveForcedLeaveTypeId();
         $vacationLeaveTypeId = $this->creditService->resolveVacationLeaveTypeId();
+        $reservationDeductibleDays = ($eligibility['has_future_year_resettable'] ?? false) === true
+            ? (float) ($eligibility['current_year_days'] ?? 0.0)
+            : $deductibleDays;
         if (LeaveType::isForcedLeaveType($leaveType, (int) $validated['leave_type_id'])) {
-            $linkedVacationLeaveReservedDays = round(max($deductibleDays, 0.0), 3);
+            $linkedVacationLeaveReservedDays = round(max($reservationDeductibleDays, 0.0), 3);
         } elseif ($isAdminFiling && ! $appliedAllowSlVlCrossDeduction) {
             $linkedVacationLeaveReservedDays = $this->creditService->resolveLeaveTypeVacationLeaveDeductionDays(
                 $leaveType,
                 (int) $validated['leave_type_id'],
                 false,
                 (float) $validated['total_days'],
-                $deductibleDays,
+                $reservationDeductibleDays,
                 $forcedLeaveTypeId,
                 $vacationLeaveTypeId,
                 (float) ($eligibility['available_balance'] ?? 0.0)
@@ -7781,7 +7990,7 @@ class LeaveWorkflowService
             $leaveType,
             (int) $validated['leave_type_id'],
             false,
-            $deductibleDays,
+            $reservationDeductibleDays,
             $forcedLeaveTypeId
         );
 

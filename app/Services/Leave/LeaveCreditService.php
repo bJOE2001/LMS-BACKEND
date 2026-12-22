@@ -972,7 +972,16 @@ class LeaveCreditService
         $forcedLeaveTypeId = $this->resolveForcedLeaveTypeId();
         $vacationLeaveTypeId = $this->resolveVacationLeaveTypeId();
         $sickLeaveTypeId = $this->resolveSickLeaveTypeId();
+        $futureYearService = app(FutureYearResettableLeaveService::class);
         $pendingReservedDays = 0.0;
+
+        if ($vacationLeaveTypeId !== null && $canonicalLeaveTypeId === $vacationLeaveTypeId) {
+            $pendingReservedDays += $futureYearService->getReservedDeferredVacationDays(
+                $employeeControlNo,
+                $canonicalLeaveTypeId,
+                $exceptAppId
+            );
+        }
 
         foreach ($pendingApplications as $pendingApplication) {
             $applicationLeaveType = $pendingApplication->leaveType
@@ -985,6 +994,31 @@ class LeaveCreditService
                 ?? (int) $pendingApplication->leave_type_id;
             $applicationDeductibleDays = $this->calculationService->resolveApplicationDeductibleDays($pendingApplication);
             $applicationTotalDays = round((float) ($pendingApplication->total_days ?? $applicationDeductibleDays), 3);
+
+            if ($futureYearService->isResettableYearly($applicationLeaveType) && $applicationDeductibleDays > 0.0) {
+                $activeYear = $futureYearService->resolveActiveBalanceYear($employeeControlNo, $applicationLeaveTypeId);
+                $pendingSplit = $futureYearService->splitDeductibleDaysByYear(
+                    $pendingApplication->resolvedSelectedDates(),
+                    is_array($pendingApplication->selected_date_coverage) ? $pendingApplication->selected_date_coverage : null,
+                    is_array($pendingApplication->selected_date_pay_status) ? $pendingApplication->selected_date_pay_status : null,
+                    $applicationDeductibleDays,
+                    $pendingApplication->start_date?->toDateString(),
+                    $activeYear
+                );
+
+                if ($pendingSplit['has_future_year']) {
+                    if ($vacationLeaveTypeId !== null && $canonicalLeaveTypeId === $vacationLeaveTypeId && LeaveType::isForcedLeaveType($applicationLeaveType, $applicationLeaveTypeId)) {
+                        $pendingReservedDays += $applicationDeductibleDays;
+
+                        continue;
+                    }
+
+                    $applicationDeductibleDays = (float) ($pendingSplit['current_year_days'] ?? 0.0);
+                    if ($applicationDeductibleDays <= 0.0) {
+                        continue;
+                    }
+                }
+            }
 
             $pendingReservedDays += $this->resolvePendingReservedDaysContributionForTrackedLeaveType(
                 $pendingApplication,
@@ -1196,6 +1230,18 @@ class LeaveCreditService
             }
 
             return;
+        }
+
+        $pendingDeferredRows = app(FutureYearResettableLeaveService::class)
+            ->getPendingDeferredByApplicationIds([(int) $app->id])[(int) $app->id] ?? [];
+        if ($pendingDeferredRows !== []) {
+            $primaryPendingDeferredDays = 0.0;
+            foreach ($pendingDeferredRows as $deferredRow) {
+                if (! $deferredRow->is_linked_vacation) {
+                    $primaryPendingDeferredDays = round($primaryPendingDeferredDays + (float) $deferredRow->days, 3);
+                }
+            }
+            $sourceDeductibleDays = round(max($sourceDeductibleDays - $primaryPendingDeferredDays, 0.0), 3);
         }
 
         $primaryRefundDays = $this->resolveStoredPrimaryLeaveDeduction(
@@ -1911,8 +1957,11 @@ class LeaveCreditService
         float &$requiredVacationLeaveDays,
         float $requiredLinkedSickLeaveDays,
         ?int $vacationLeaveTypeId,
-        ?callable $validateAdminMonetization = null
+        ?callable $validateAdminMonetization = null,
+        bool $hasFutureYearDeferred = false,
+        ?string $ownerControlNoForFutureYear = null
     ): ?JsonResponse {
+        $futureYearService = app(FutureYearResettableLeaveService::class);
         if ($app->employee_control_no) {
             $deductTypeId = $this->resolveCanonicalLeaveTypeId((int) $app->leave_type_id)
                 ?? (int) $app->leave_type_id;
@@ -1925,7 +1974,7 @@ class LeaveCreditService
             if ($isForcedLeaveApplication) {
                 $requiredVacationLeaveDays = round(max($daysToDeduct, 0.0), 3);
                 $requiredPrimaryLeaveDays = 0.0;
-            } elseif ($usesVacationLeaveTopUpForScheduleExcess) {
+            } elseif ($usesVacationLeaveTopUpForScheduleExcess && ! $hasFutureYearDeferred) {
                 $requiredVacationLeaveDays = round(max($daysToDeduct - max($currentBalance, 0.0), 0.0), 3);
                 $requiredPrimaryLeaveDays = round(max($daysToDeduct - $requiredVacationLeaveDays, 0.0), 3);
             }
@@ -1965,22 +2014,28 @@ class LeaveCreditService
                     $vacationLeaveTypeId
                 );
                 $currentVacationBalance = $vacationBalance ? (float) $vacationBalance->balance : 0.0;
-                if ($isForcedLeaveApplication && $currentVacationBalance <= 0.0) {
-                    return $this->buildRequiredForcedLeaveVacationBalanceResponse($currentVacationBalance);
+                $deferredReservedVl = $futureYearService->getReservedDeferredVacationDays(
+                    (string) ($ownerControlNoForFutureYear ?? $app->employee_control_no),
+                    $vacationLeaveTypeId,
+                    (int) $app->id
+                );
+                $effectiveVacationBalance = max(round($currentVacationBalance - $deferredReservedVl, 3), 0.0);
+                if ($isForcedLeaveApplication && $effectiveVacationBalance <= 0.0) {
+                    return $this->buildRequiredForcedLeaveVacationBalanceResponse($effectiveVacationBalance);
                 }
 
-                if ($currentVacationBalance + 1e-9 < $requiredVacationLeaveDays) {
+                if ($effectiveVacationBalance + 1e-9 < $requiredVacationLeaveDays) {
                     if ($usesVacationLeaveTopUpForScheduleExcess) {
                         return $this->buildInsufficientVacationLeaveTopUpResponse(
                             $leaveType,
-                            $currentVacationBalance,
+                            $effectiveVacationBalance,
                             $requiredVacationLeaveDays
                         );
                     }
 
                     return $this->buildInsufficientLinkedVacationLeaveBalanceResponse(
                         $leaveType,
-                        $currentVacationBalance,
+                        $effectiveVacationBalance,
                         $requiredVacationLeaveDays
                     );
                 }
@@ -2012,7 +2067,7 @@ class LeaveCreditService
             if ($isForcedLeaveApplication) {
                 $requiredVacationLeaveDays = round(max($daysToDeduct, 0.0), 3);
                 $requiredPrimaryLeaveDays = 0.0;
-            } elseif ($usesVacationLeaveTopUpForScheduleExcess) {
+            } elseif ($usesVacationLeaveTopUpForScheduleExcess && ! $hasFutureYearDeferred) {
                 $requiredVacationLeaveDays = round(max($daysToDeduct - max($currentBalance, 0.0), 0.0), 3);
                 $requiredPrimaryLeaveDays = round(max($daysToDeduct - $requiredVacationLeaveDays, 0.0), 3);
             }
@@ -2050,22 +2105,28 @@ class LeaveCreditService
                     $vacationLeaveTypeId
                 );
                 $currentVacationBalance = $vacationBalance ? (float) $vacationBalance->balance : 0.0;
-                if ($isForcedLeaveApplication && $currentVacationBalance <= 0.0) {
-                    return $this->buildRequiredForcedLeaveVacationBalanceResponse($currentVacationBalance);
+                $deferredReservedVl = $futureYearService->getReservedDeferredVacationDays(
+                    (string) ($ownerControlNoForFutureYear ?? $app->employee_control_no),
+                    $vacationLeaveTypeId,
+                    (int) $app->id
+                );
+                $effectiveVacationBalance = max(round($currentVacationBalance - $deferredReservedVl, 3), 0.0);
+                if ($isForcedLeaveApplication && $effectiveVacationBalance <= 0.0) {
+                    return $this->buildRequiredForcedLeaveVacationBalanceResponse($effectiveVacationBalance);
                 }
 
-                if ($currentVacationBalance + 1e-9 < $requiredVacationLeaveDays) {
+                if ($effectiveVacationBalance + 1e-9 < $requiredVacationLeaveDays) {
                     if ($usesVacationLeaveTopUpForScheduleExcess) {
                         return $this->buildInsufficientVacationLeaveTopUpResponse(
                             $leaveType,
-                            $currentVacationBalance,
+                            $effectiveVacationBalance,
                             $requiredVacationLeaveDays
                         );
                     }
 
                     return $this->buildInsufficientLinkedVacationLeaveBalanceResponse(
                         $leaveType,
-                        $currentVacationBalance,
+                        $effectiveVacationBalance,
                         $requiredVacationLeaveDays
                     );
                 }

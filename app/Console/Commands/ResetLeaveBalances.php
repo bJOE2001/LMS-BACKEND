@@ -5,6 +5,7 @@ namespace App\Console\Commands;
 use App\Models\Leave\LeaveBalance;
 use App\Models\Leave\LeaveBalanceAccrualHistory;
 use App\Models\Leave\LeaveType;
+use App\Services\Leave\FutureYearResettableLeaveService;
 use Illuminate\Console\Command;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -113,6 +114,20 @@ class ResetLeaveBalances extends Command
         }
 
         $this->info("Reset {$totalReset} balance(s) across {$resettableTypes->count()} leave type(s).");
+
+        $deferredSummary = app(FutureYearResettableLeaveService::class)->applyDeferredDeductionsForYear($year);
+        if (($deferredSummary['rows_evaluated'] ?? 0) > 0) {
+            $this->line(
+                sprintf(
+                    '  Deferred future-year deductions (%d): evaluated %d row(s), applied %s day(s) across %d row(s), uncovered %s day(s).',
+                    $year,
+                    (int) ($deferredSummary['rows_evaluated'] ?? 0),
+                    $this->formatDays((float) ($deferredSummary['total_days_applied'] ?? 0)),
+                    (int) ($deferredSummary['rows_applied'] ?? 0),
+                    $this->formatDays((float) ($deferredSummary['total_uncovered'] ?? 0))
+                )
+            );
+        }
 
         return self::SUCCESS;
     }

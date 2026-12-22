@@ -13,6 +13,7 @@ use App\Models\Leave\LeaveApplicationUpdateRequest;
 use App\Models\Leave\LeaveBalance;
 use App\Models\Leave\LeaveType;
 use App\Models\Notification;
+use App\Services\Leave\FutureYearResettableLeaveService;
 use App\Services\WorkScheduleService;
 use App\Traits\FiltersEmployeeControlNos;
 use Carbon\CarbonImmutable;
@@ -644,6 +645,52 @@ class AdminDashboardController extends Controller
         $linkedVacationLeaveReservedDays = 0.0;
         $linkedSickLeaveReservedDays = 0.0;
         $isForcedLeave = LeaveType::isForcedLeaveType($leaveType, (int) $leaveType->id);
+        $futureYearService = app(FutureYearResettableLeaveService::class);
+        $selfFutureYearSplit = [
+            'current_year_days' => $requestedDeductibleDays,
+            'future_days_by_year' => [],
+            'has_future_year' => false,
+        ];
+        if (
+            $adminEmployeeControlNo
+            && $futureYearService->isResettableYearly($leaveType)
+            && $requestedPayMode !== LeaveApplication::PAY_MODE_WITHOUT_PAY
+            && $requestedDeductibleDays > 0.0
+        ) {
+            $selfActiveYear = $futureYearService->resolveActiveBalanceYear($adminEmployeeControlNo, (int) $leaveType->id);
+            $selfFutureYearSplit = $futureYearService->splitDeductibleDaysByYear(
+                $resolvedSelectedDates,
+                $selectedDateCoverage,
+                $selectedDatePayStatus,
+                $requestedDeductibleDays,
+                (string) ($validated['start_date'] ?? ''),
+                $selfActiveYear
+            );
+            foreach ($selfFutureYearSplit['future_days_by_year'] as $futureYear => $futureDays) {
+                $availableFutureQuota = $futureYearService->getAvailableQuotaForFutureYear(
+                    $adminEmployeeControlNo,
+                    $leaveType,
+                    (int) $futureYear
+                );
+                if ($availableFutureQuota + 1e-9 < (float) $futureDays) {
+                    return response()->json([
+                        'message' => "Insufficient {$leaveType->name} quota for {$futureYear}. Available for {$futureYear}: "
+                            .self::formatDays($availableFutureQuota)
+                            .', Requested: '
+                            .self::formatDays((float) $futureDays)
+                            .'.',
+                        'errors' => [
+                            'total_days' => [
+                                'Only '
+                                .self::formatDays($availableFutureQuota)
+                                ." day(s) of {$leaveType->name} remain available for {$futureYear}.",
+                            ],
+                        ],
+                    ], 422);
+                }
+            }
+        }
+        $selfImmediateDeductibleDays = (float) ($selfFutureYearSplit['current_year_days'] ?? $requestedDeductibleDays);
         if ($isForcedLeave) {
             $requestedPayMode = LeaveApplication::PAY_MODE_WITH_PAY;
             $selectedDatePayStatus = [];
@@ -655,22 +702,36 @@ class AdminDashboardController extends Controller
                 $requestedTotalDays,
                 $adminEmployeeControlNo
             );
+            if ($adminEmployeeControlNo && $futureYearService->isResettableYearly($leaveType)) {
+                $selfActiveYear = $futureYearService->resolveActiveBalanceYear($adminEmployeeControlNo, (int) $leaveType->id);
+                $selfFutureYearSplit = $futureYearService->splitDeductibleDaysByYear(
+                    $resolvedSelectedDates,
+                    $selectedDateCoverage,
+                    $selectedDatePayStatus,
+                    $requestedDeductibleDays,
+                    (string) ($validated['start_date'] ?? ''),
+                    $selfActiveYear
+                );
+                $selfImmediateDeductibleDays = (float) ($selfFutureYearSplit['current_year_days'] ?? $requestedDeductibleDays);
+            }
 
-            $forcedLeaveBalance = $this->findAdminEmployeeBalanceByLeaveType($admin, (int) $leaveType->id);
-            $availableForcedLeaveBalance = $forcedLeaveBalance ? (float) $forcedLeaveBalance->balance : 0.0;
-            if ($availableForcedLeaveBalance <= 0.0) {
-                return response()->json([
-                    'message' => 'Insufficient Mandatory / Forced Leave balance.',
-                    'errors' => [
-                        'leave_type_id' => ['Mandatory / Forced Leave has no remaining balance.'],
-                        'forced_leave_balance' => [
-                            'Available Mandatory / Forced Leave is '
-                            .self::formatDays($availableForcedLeaveBalance)
-                            .'.',
+            if ($selfImmediateDeductibleDays > 0.0) {
+                $forcedLeaveBalance = $this->findAdminEmployeeBalanceByLeaveType($admin, (int) $leaveType->id);
+                $availableForcedLeaveBalance = $forcedLeaveBalance ? (float) $forcedLeaveBalance->balance : 0.0;
+                if ($availableForcedLeaveBalance <= 0.0) {
+                    return response()->json([
+                        'message' => 'Insufficient Mandatory / Forced Leave balance.',
+                        'errors' => [
+                            'leave_type_id' => ['Mandatory / Forced Leave has no remaining balance.'],
+                            'forced_leave_balance' => [
+                                'Available Mandatory / Forced Leave is '
+                                .self::formatDays($availableForcedLeaveBalance)
+                                .'.',
+                            ],
                         ],
-                    ],
-                    'available_forced_leave_days' => $availableForcedLeaveBalance,
-                ], 422);
+                        'available_forced_leave_days' => $availableForcedLeaveBalance,
+                    ], 422);
+                }
             }
 
             if ($vacationLeaveTypeId === null) {
@@ -686,7 +747,11 @@ class AdminDashboardController extends Controller
 
             if ($vacationLeaveTypeId !== null) {
                 $vacationBalance = $this->findAdminEmployeeBalanceByLeaveType($admin, (int) $vacationLeaveTypeId);
-                $availableVacationBalance = $vacationBalance ? (float) $vacationBalance->balance : 0.0;
+                $rawVacationBalance = $vacationBalance ? (float) $vacationBalance->balance : 0.0;
+                $deferredReservedVl = $adminEmployeeControlNo
+                    ? $futureYearService->getReservedDeferredVacationDays($adminEmployeeControlNo, (int) $vacationLeaveTypeId)
+                    : 0.0;
+                $availableVacationBalance = max(round($rawVacationBalance - $deferredReservedVl, 3), 0.0);
                 if ($availableVacationBalance <= 0.0) {
                     return response()->json([
                         'message' => 'Mandatory / Forced Leave requires available Vacation Leave balance.',
@@ -740,7 +805,7 @@ class AdminDashboardController extends Controller
                     ], 422);
                 }
 
-                $linkedVacationLeaveReservedDays = $requiredVacationLeaveDays;
+                $linkedVacationLeaveReservedDays = $selfImmediateDeductibleDays;
             }
         }
 
@@ -813,9 +878,13 @@ class AdminDashboardController extends Controller
             $leaveType->is_credit_based
             && $requestedPayMode !== LeaveApplication::PAY_MODE_WITHOUT_PAY
             && ! $isForcedLeave
+            && ! (($selfFutureYearSplit['has_future_year'] ?? false) && $selfImmediateDeductibleDays <= 0.0)
         ) {
             $balance = $this->findAdminEmployeeBalanceByLeaveType($admin, (int) $leaveType->id);
             $currentBalance = $balance ? (float) $balance->balance : 0.0;
+            $checkDeductibleDays = ($selfFutureYearSplit['has_future_year'] ?? false)
+                ? $selfImmediateDeductibleDays
+                : $deductibleDays;
 
             if ($usesVacationLeaveTopUpForScheduleExcess) {
                 if ($currentBalance + 1e-9 < $requiredPrimaryLeaveDays) {
@@ -870,7 +939,7 @@ class AdminDashboardController extends Controller
                         ], 422);
                     }
                 }
-            } elseif ($currentBalance + 1e-9 < $deductibleDays) {
+            } elseif ($currentBalance + 1e-9 < $checkDeductibleDays) {
                 $requiredAlternateLeaveDays = $this->resolveSlVlCrossDeductionRequiredDays(
                     $resolvedSelectedDates,
                     $selectedDateCoverage,

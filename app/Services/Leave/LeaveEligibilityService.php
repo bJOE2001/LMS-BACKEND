@@ -2198,7 +2198,12 @@ class LeaveEligibilityService
         ?float $requestedCtoHours = null,
         bool $allowVacationLeaveTopUp = false,
         ?callable $employeeFinder = null,
-        ?callable $balanceSnapshotResolver = null
+        ?callable $balanceSnapshotResolver = null,
+        ?array $selectedDates = null,
+        ?array $selectedDateCoverage = null,
+        ?array $selectedDatePayStatus = null,
+        ?string $startDate = null,
+        ?int $exceptAppId = null
     ): array|JsonResponse {
         $leaveType = LeaveType::find($leaveTypeId);
         if (! $leaveType) {
@@ -2313,6 +2318,107 @@ class LeaveEligibilityService
                 fn (string $no) => $this->controlNoCandidates($no, $employeeFinder),
                 $employeeFinder
             );
+        }
+
+        $futureYearService = app(FutureYearResettableLeaveService::class);
+        $hasFutureYearResettable = false;
+        $currentYearDays = round(max((float) ($requestedDeductibleDays ?? $requestedDays), 0.0), 3);
+        $futureDaysByYear = [];
+        if (
+            $futureYearService->isResettableYearly($leaveType)
+            && $normalizedPayMode !== LeaveApplication::PAY_MODE_WITHOUT_PAY
+            && $currentYearDays > 0.0
+            && ((is_array($selectedDates) && $selectedDates !== []) || ($startDate !== null && trim($startDate) !== ''))
+        ) {
+            $activeYear = $futureYearService->resolveActiveBalanceYear($employeeControlNo, $leaveTypeId);
+            $split = $futureYearService->splitDeductibleDaysByYear(
+                $selectedDates,
+                $selectedDateCoverage,
+                $selectedDatePayStatus,
+                $currentYearDays,
+                $startDate,
+                $activeYear
+            );
+            $hasFutureYearResettable = (bool) ($split['has_future_year'] ?? false);
+            $currentYearDays = (float) ($split['current_year_days'] ?? $currentYearDays);
+            $futureDaysByYear = is_array($split['future_days_by_year'] ?? null) ? $split['future_days_by_year'] : [];
+        }
+
+        if ($hasFutureYearResettable) {
+            foreach ($futureDaysByYear as $futureYear => $futureDays) {
+                $availableFutureQuota = $futureYearService->getAvailableQuotaForFutureYear(
+                    $employeeControlNo,
+                    $leaveType,
+                    (int) $futureYear,
+                    $exceptAppId
+                );
+                if ($availableFutureQuota + 1e-9 < (float) $futureDays) {
+                    return response()->json([
+                        'message' => "Insufficient {$leaveType->name} quota for {$futureYear}. Available for {$futureYear}: "
+                            .LeaveWorkflowService::formatDays($availableFutureQuota)
+                            .', Requested: '
+                            .LeaveWorkflowService::formatDays((float) $futureDays)
+                            .'.',
+                        'errors' => [
+                            'total_days' => [
+                                'Only '
+                                .LeaveWorkflowService::formatDays($availableFutureQuota)
+                                ." day(s) of {$leaveType->name} remain available for {$futureYear}.",
+                            ],
+                        ],
+                    ], 422);
+                }
+            }
+
+            if ($currentYearDays <= 0.0) {
+                if ($isForcedLeaveType) {
+                    if ($vacationLeaveTypeId === null) {
+                        return $this->creditService()->buildRequiredForcedLeaveVacationBalanceResponse(0.0);
+                    }
+
+                    $vacationBalanceSnapshot = $balanceSnapshotResolver !== null
+                        ? $balanceSnapshotResolver($employeeControlNo, $vacationLeaveTypeId)
+                        : $this->creditService()->resolveEmployeeLeaveBalanceSnapshot(
+                            $employeeControlNo,
+                            $vacationLeaveTypeId,
+                            fn (string $no) => $this->controlNoCandidates($no, $employeeFinder)
+                        );
+                    $availableVacationBalance = (float) ($vacationBalanceSnapshot['available_balance'] ?? 0.0);
+                    $totalFutureForcedDays = round(array_sum($futureDaysByYear), 3);
+                    if ($availableVacationBalance <= 0.0) {
+                        return $this->creditService()->buildRequiredForcedLeaveVacationBalanceResponse($availableVacationBalance);
+                    }
+                    if ($availableVacationBalance + 1e-9 < $totalFutureForcedDays) {
+                        return $this->creditService()->buildInsufficientLinkedVacationLeaveBalanceResponse(
+                            $leaveType,
+                            $availableVacationBalance,
+                            $totalFutureForcedDays
+                        );
+                    }
+                }
+
+                return [
+                    'leave_type' => $leaveType,
+                    'balance' => null,
+                    'available_balance' => null,
+                    'balance_hours' => null,
+                    'available_balance_hours' => null,
+                    'pending_reserved_days' => 0.0,
+                    'pending_reserved_hours' => 0.0,
+                    'required_balance_days' => 0.0,
+                    'required_balance_hours' => null,
+                    'required_forced_leave_days' => 0.0,
+                    'required_vacation_leave_days' => $isForcedLeaveType ? round(array_sum($futureDaysByYear), 3) : 0.0,
+                    'insufficient_balance' => false,
+                    'has_future_year_resettable' => true,
+                    'current_year_days' => 0.0,
+                    'future_days_by_year' => $futureDaysByYear,
+                ];
+            }
+
+            if (! $isForcedLeaveType) {
+                $requiredBalanceDays = $currentYearDays;
+            }
         }
 
         $balanceSnapshot = $balanceSnapshotResolver !== null
@@ -2439,6 +2545,9 @@ class LeaveEligibilityService
             'required_forced_leave_days' => $requiredForcedLeaveDays,
             'required_vacation_leave_days' => $requiredVacationLeaveDays,
             'insufficient_balance' => $insufficientBalance,
+            'has_future_year_resettable' => $hasFutureYearResettable,
+            'current_year_days' => $currentYearDays,
+            'future_days_by_year' => $futureDaysByYear,
         ];
     }
 }
